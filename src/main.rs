@@ -1,0 +1,185 @@
+use anyhow::{Context, Result};
+use caldec::agents::{self, Outcome};
+use caldec::graph;
+use caldec::index;
+use caldec::project::{AGENT_FILES, InitOutcome, Project};
+use caldec::query;
+use caldec::state::Change;
+use caldec::symbols;
+use clap::{Parser, Subcommand};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+#[derive(Parser)]
+#[command(name = "caldec", version, about = "Token-efficient context compiler")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Initialize Caldec in the current directory, and write or refresh
+    /// AGENTS.md and the caldec skill so coding agents know how to use it
+    Init {
+        /// Don't write AGENTS.md or .claude/skills/caldec/SKILL.md
+        #[arg(long)]
+        no_agent_files: bool,
+    },
+    /// Show files changed since the last index
+    Status,
+    /// Build or refresh the index
+    Index,
+    /// Print the indexed symbols of a file
+    Symbols {
+        /// Source file (relative to the current directory)
+        file: PathBuf,
+    },
+    /// Show project context: an overview, a directory, a file, or a symbol
+    Query {
+        /// Directory (`src/`), file (`src/a.ts`), or symbol (`UserRepo.find`,
+        /// `src/a.ts#UserRepo.find`). Omit for a project overview.
+        target: Option<String>,
+        /// Don't bring the index up to date first
+        #[arg(long)]
+        no_refresh: bool,
+        /// List every entry instead of summarizing long lists by directory
+        #[arg(long)]
+        all: bool,
+    },
+    /// Print the graph edges into and out of a file and its symbols
+    Graph {
+        /// Source file (relative to the current directory)
+        file: PathBuf,
+    },
+}
+
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    match cli.command {
+        Command::Init { no_agent_files } => {
+            let (project, outcome) = Project::init(&cwd)?;
+            let verb = match outcome {
+                InitOutcome::Created => "initialized",
+                InitOutcome::AlreadyInitialized => "already initialized",
+            };
+            println!("{verb} {}", project.caldec_dir().display());
+            if !no_agent_files {
+                // One at a time, so an error never hides a file already written.
+                // Problems are warnings: the project itself is initialized.
+                for &path in AGENT_FILES {
+                    let shown = match agents::agents_md_target(&project) {
+                        Ok(t) if path == agents::AGENTS_MD && t != path => {
+                            format!("{t} ({path} links to it)")
+                        }
+                        _ => path.to_string(),
+                    };
+                    match agents::install_one(&project, path) {
+                        Ok(Outcome::Created) => println!("created {shown}"),
+                        Ok(Outcome::Updated) => println!("updated {shown}"),
+                        Ok(Outcome::Unchanged) => println!("unchanged {shown}"),
+                        Ok(Outcome::Skipped(reason)) => eprintln!("warning: {reason}"),
+                        Err(e) => eprintln!("warning: {path} not written: {e:#}"),
+                    }
+                }
+            }
+        }
+        Command::Status => {
+            let project = Project::discover(&cwd)?;
+            let scan = index::scan(&project)?;
+            warn(&scan.warnings);
+            print_changes(&scan.changes);
+            if scan.changes.is_empty() {
+                println!("clean ({} files)", scan.current.len());
+            }
+        }
+        Command::Index => {
+            let project = Project::discover(&cwd)?;
+            let r = index::run(&project)?;
+            warn(&r.warnings);
+            let full = if r.full { " (full rebuild)" } else { "" };
+            println!(
+                "indexed {} files, {} changed, parsed {} ({} symbols){full}",
+                r.files, r.changed, r.parsed, r.symbols
+            );
+            if let Some(g) = r.graph {
+                println!(
+                    "graph: {} imports ({} unresolved), {} refs, {} calls; re-resolved {}/{} files",
+                    g.imports, g.unresolved, g.refs, g.calls, g.resolved, g.files
+                );
+            }
+        }
+        Command::Symbols { file } => {
+            let project = Project::discover(&cwd)?;
+            let rel = project_relative(&project, &cwd, &file)?;
+            let parsed = symbols::load(&project, &rel)?.with_context(|| {
+                format!("not indexed: {rel} (unsupported language, or run `caldec index`)")
+            })?;
+            for s in &parsed.symbols {
+                println!("{}", symbols::symbol_line(s));
+            }
+        }
+        Command::Query {
+            target,
+            no_refresh,
+            all,
+        } => {
+            let project = Project::discover(&cwd)?;
+            if !no_refresh {
+                // Cheap when nothing changed, and keeps answers current.
+                let r = index::run(&project)?;
+                warn(&r.warnings);
+            }
+            let target = query::target(&project, &cwd, target.as_deref())?;
+            let ix = query::Index::load(&project)?;
+            print!(
+                "{}",
+                query::run(&project, &ix, &target, query::Opts { all })?
+            );
+            ix.leak();
+        }
+        Command::Graph { file } => {
+            let project = Project::discover(&cwd)?;
+            let rel = project_relative(&project, &cwd, &file)?;
+            let edges = graph::load(&project)?.context("no graph yet (run `caldec index`)")?;
+            for e in edges.iter().filter(|e| e.touches(&rel)) {
+                println!("{}", graph::edge_line(e));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A user-supplied file path as a project-relative path (see [`Project::locate`]).
+fn project_relative(project: &Project, cwd: &Path, arg: &Path) -> Result<String> {
+    project
+        .locate(cwd, &arg.to_string_lossy())?
+        .with_context(|| format!("cannot resolve {}", arg.display()))
+}
+
+fn warn(warnings: &[String]) {
+    for w in warnings {
+        eprintln!("warning: {w}");
+    }
+}
+
+fn print_changes(changes: &[Change]) {
+    for c in changes {
+        match c {
+            Change::Added(p) => println!("A {p}"),
+            Change::Modified(p) => println!("M {p}"),
+            Change::Deleted(p) => println!("D {p}"),
+            Change::Renamed { from, to } => println!("R {from} -> {to}"),
+        }
+    }
+}

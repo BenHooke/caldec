@@ -1,0 +1,486 @@
+//! `caldec query`: overview, directory, file and symbol views.
+
+use caldec::index;
+use caldec::project::Project;
+use caldec::query::{self, Index, Opts, Target, tidy};
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use tempfile::TempDir;
+
+fn write(path: &Path, contents: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, contents).unwrap();
+}
+
+fn fixture() -> (TempDir, Project) {
+    let tmp = TempDir::new().unwrap();
+    let d = tmp.path();
+    let p = Project::init(d).unwrap().0;
+    write(
+        &d.join("src/models/user.ts"),
+        "export interface User { id: string }
+export class UserRepo {
+  find(id: string): User { return this.load(id); }
+  load(id: string): User { return { id }; }
+}",
+    );
+    write(
+        &d.join("src/util.ts"),
+        "export function helper() {}\nfunction internal() {}",
+    );
+    write(
+        &d.join("src/service.ts"),
+        "import { UserRepo, User } from './models/user';
+import { helper } from './util';
+import { Injectable } from '@nestjs/common';
+import { gone } from './missing';
+
+@Injectable()
+export class Svc {
+  constructor(private readonly repo: UserRepo) {}
+  run(
+    id: string,
+  ): User {
+    helper();
+    return this.repo.find(id);
+  }
+}
+helper();",
+    );
+    index::run(&p).unwrap();
+    (tmp, p)
+}
+
+fn q(p: &Project, target: Target) -> String {
+    let ix = Index::load(p).unwrap();
+    query::run(p, &ix, &target, Opts::default()).unwrap()
+}
+
+#[test]
+fn overview() {
+    let (_tmp, p) = fixture();
+    assert_eq!(
+        q(&p, Target::Overview),
+        "project: 3 code files (3 tracked), 11 symbols
+graph: 3 imports, 3 refs, 4 calls (calls are inferred by name)
+dirs (code files):
+ src/ 3 (models/ 1)
+most used (←N: used in N other files):
+ src/models/user.ts#User ←1
+ src/models/user.ts#UserRepo ←1
+ src/models/user.ts#UserRepo.find ←1
+ src/util.ts#helper ←1
+packages (files importing): @nestjs/common 1
+next: caldec query <dir>/ | <file> | <symbol>
+"
+    );
+}
+
+#[test]
+fn directory() {
+    let (_tmp, p) = fixture();
+    assert_eq!(
+        q(&p, Target::Directory("src".into())),
+        "src/ 3 code files
+ service.ts: Svc
+ util.ts: helper +1 internal
+ models/ 1 file
+next: caldec query src/<file> | src/<dir>/
+"
+    );
+}
+
+#[test]
+fn file() {
+    let (_tmp, p) = fixture();
+    assert_eq!(
+        q(&p, Target::File("src/service.ts".into())),
+        "src/service.ts: 4 symbols, used in 0 other files
+imports:
+ src/models/: user.ts{UserRepo,User}
+ src/: util.ts{helper}
+packages: @nestjs/common{Injectable}
+unresolved: ./missing
+6-15 export @Injectable() class Svc
+ 8 constructor(private readonly repo: UserRepo)
+ 9-14 run(id: string,): User
+   → UserRepo.find, helper
+module code → helper
+"
+    );
+}
+
+#[test]
+fn file_shows_incoming_use_and_members() {
+    let (_tmp, p) = fixture();
+    assert_eq!(
+        q(&p, Target::File("src/models/user.ts".into())),
+        "src/models/user.ts: 5 symbols, used in 1 other file
+used by: src/service.ts
+1 export interface User ←1
+ 1 id: string
+2-5 export class UserRepo ←1
+ 3 find(id: string): User ←1
+   → UserRepo.load
+ 4 load(id: string): User
+"
+    );
+}
+
+#[test]
+fn symbol_detail() {
+    let (_tmp, p) = fixture();
+    assert_eq!(
+        q(&p, Target::Symbol("UserRepo.find".into())),
+        "src/models/user.ts#UserRepo.find :3
+find(id: string): User
+callers (1): Svc.run:13
+calls (1): UserRepo.load
+"
+    );
+    assert_eq!(
+        q(&p, Target::Symbol("UserRepo".into())),
+        "src/models/user.ts#UserRepo :2-5
+export class UserRepo
+ 3 find(id: string): User ←1
+ 4 load(id: string): User
+imported by (1): src/service.ts
+"
+    );
+}
+
+#[test]
+fn symbol_lookup_forms() {
+    let (tmp, p) = fixture();
+    write(
+        &tmp.path().join("src/other.ts"),
+        "export class Other { find() {} }",
+    );
+    index::run(&p).unwrap();
+
+    // A member name shared by two classes lists both.
+    let out = q(&p, Target::Symbol("find".into()));
+    assert!(
+        out.starts_with("2 symbols match \"find\" (most used first):\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains(" src/models/user.ts#UserRepo.find  find(id: string): User ←1\n"),
+        "{out}"
+    );
+    assert!(out.ends_with("next: caldec query '<file>#<name>'\n"));
+
+    // A full id picks one.
+    let out = q(&p, Target::Symbol("src/other.ts#Other.find".into()));
+    assert!(out.starts_with("src/other.ts#Other.find :1\n"), "{out}");
+    assert!(out.contains("no known users"));
+
+    // Unknown names are an error with a hint.
+    let ix = Index::load(&p).unwrap();
+    let err = query::run(&p, &ix, &Target::Symbol("nope".into()), Opts::default()).unwrap_err();
+    assert!(
+        err.to_string().contains("no symbol matches \"nope\""),
+        "{err}"
+    );
+}
+
+#[test]
+fn long_user_lists_are_summarized_by_directory() {
+    let tmp = TempDir::new().unwrap();
+    let d = tmp.path();
+    let p = Project::init(d).unwrap().0;
+    write(&d.join("lib/core.ts"), "export function core() {}");
+    for i in 0..12 {
+        write(
+            &d.join(format!("app/api/r{i}.ts")),
+            "import { core } from '../../lib/core';\ncore();",
+        );
+    }
+    write(
+        &d.join("app/page.ts"),
+        "import { core } from '../lib/core';\ncore();",
+    );
+    index::run(&p).unwrap();
+
+    let out = q(&p, Target::File("lib/core.ts".into()));
+    assert!(
+        out.contains("used by: app/api/ 12, app/ 1 (--all to list)\n"),
+        "{out}"
+    );
+    let out = q(&p, Target::Symbol("core".into()));
+    assert!(
+        out.contains("callers (13): app/api/ 12, app/ 1 (--all to list)\n"),
+        "{out}"
+    );
+
+    let ix = Index::load(&p).unwrap();
+    let all = query::run(&p, &ix, &Target::Symbol("core".into()), Opts { all: true }).unwrap();
+    assert!(all.contains("app/api/r0.ts:2"), "{all}");
+    assert!(!all.contains("--all to list"));
+}
+
+#[test]
+fn tidy_signatures() {
+    assert_eq!(
+        tidy("update( @Param('id') id: string, )"),
+        "update(@Param('id') id: string,)"
+    );
+    assert_eq!(tidy("f( a , b )"), "f(a, b)");
+    assert_eq!(tidy("g(x: [ string ])"), "g(x: [string])");
+    // String contents are untouched.
+    assert_eq!(tidy("@Get('( a , b )') h()"), "@Get('( a , b )') h()");
+    assert_eq!(tidy(r#"k(s = "x\" ( y")"#), r#"k(s = "x\" ( y")"#);
+}
+
+// ---- CLI ----
+
+fn caldec(dir: &Path, args: &[&str]) -> (bool, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_caldec"))
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    )
+}
+
+#[test]
+fn query_refreshes_the_index_unless_told_not_to() {
+    let tmp = TempDir::new().unwrap();
+    let d = tmp.path();
+    caldec(d, &["init"]);
+    write(&d.join("a.ts"), "export function first() {}");
+    // No explicit `caldec index`: the query indexes first.
+    let (ok, out, _) = caldec(d, &["query", "a.ts"]);
+    assert!(ok && out.contains("export function first()"), "{out}");
+
+    write(&d.join("a.ts"), "export function second() {}");
+    let (_, stale, _) = caldec(d, &["query", "a.ts", "--no-refresh"]);
+    assert!(
+        stale.contains("first()"),
+        "--no-refresh reads the stored index: {stale}"
+    );
+    let (_, fresh, _) = caldec(d, &["query", "a.ts"]);
+    assert!(fresh.contains("second()"), "{fresh}");
+}
+
+#[test]
+fn query_targets_resolve_relative_to_cwd() {
+    let (tmp, _p) = fixture();
+    let d = tmp.path();
+    let (ok, out, _) = caldec(&d.join("src"), &["query", "util.ts"]);
+    assert!(ok && out.starts_with("src/util.ts: 2 symbols"), "{out}");
+    let (ok, out, _) = caldec(&d.join("src"), &["query", "models"]);
+    assert!(ok && out.starts_with("src/models/ 1 code file\n"), "{out}");
+    let (ok, out, _) = caldec(&d.join("src"), &["query", "."]);
+    assert!(ok && out.starts_with("src/ 3 code files\n"), "{out}");
+}
+
+#[test]
+fn query_respects_the_project_boundary() {
+    let (tmp, _p) = fixture();
+    let d = tmp.path();
+    write(&d.join("packages/inner/x.ts"), "export const x = 1;");
+    caldec(&d.join("packages/inner"), &["init"]);
+
+    let (ok, _, err) = caldec(d, &["query", "packages/inner"]);
+    assert!(!ok && err.contains("is a separate caldec project"), "{err}");
+
+    let outside = TempDir::new().unwrap();
+    write(&outside.path().join("o.ts"), "export const o = 1;");
+    let (ok, _, err) = caldec(d, &["query", outside.path().join("o.ts").to_str().unwrap()]);
+    assert!(!ok && err.contains("outside the project"), "{err}");
+
+    let (ok, _, err) = caldec(d, &["query", "packages/inner/x.ts"]);
+    assert!(
+        !ok && err.contains("is in a separate caldec project (packages/inner/"),
+        "{err}"
+    );
+    let (ok, _, err) = caldec(d, &["query", "packages/inner/x.ts#x"]);
+    assert!(!ok && err.contains("separate caldec project"), "{err}");
+    // The root-relative fallback can't step into the nested project either.
+    let (ok, _, err) = caldec(&d.join("src"), &["query", "packages/inner"]);
+    assert!(!ok && err.contains("separate caldec project"), "{err}");
+}
+
+#[test]
+fn printed_paths_work_from_any_directory() {
+    // Caldec prints root-relative paths; pasting them back must not need a `cd`.
+    let (tmp, _p) = fixture();
+    let d = tmp.path();
+    let sub = d.join("src/models");
+    let (ok, out, _) = caldec(&sub, &["query", "src/util.ts"]);
+    assert!(ok && out.starts_with("src/util.ts: 2 symbols"), "{out}");
+    let (ok, out, _) = caldec(&sub, &["query", "src/"]);
+    assert!(ok && out.starts_with("src/ 3 code files\n"), "{out}");
+    let (ok, out, err) = caldec(&sub, &["query", "src/models/user.ts#UserRepo.find"]);
+    assert!(
+        ok && out.starts_with("src/models/user.ts#UserRepo.find "),
+        "{out}{err}"
+    );
+    // ... and the cwd-relative spelling still works.
+    let (ok, out, _) = caldec(&sub, &["query", "user.ts#UserRepo.find"]);
+    assert!(
+        ok && out.starts_with("src/models/user.ts#UserRepo.find "),
+        "{out}"
+    );
+    let (ok, out, _) = caldec(&sub, &["graph", "src/util.ts"]);
+    assert!(ok && !out.is_empty(), "{out}");
+    let (ok, out, _) = caldec(&sub, &["symbols", "src/util.ts"]);
+    assert!(ok && !out.is_empty(), "{out}");
+}
+
+#[test]
+fn cwd_relative_paths_win_over_root_relative() {
+    let tmp = TempDir::new().unwrap();
+    let d = tmp.path();
+    caldec(d, &["init", "--no-agent-files"]);
+    write(&d.join("a.ts"), "export function top() {}");
+    write(&d.join("pkg/a.ts"), "export function inner() {}");
+    let (ok, out, _) = caldec(&d.join("pkg"), &["query", "a.ts"]);
+    assert!(ok && out.starts_with("pkg/a.ts:"), "{out}");
+    let (ok, out, _) = caldec(&d.join("pkg"), &["query", "."]);
+    assert!(ok && out.starts_with("pkg/ "), "{out}");
+}
+
+#[test]
+fn unknown_names_fall_back_to_a_substring_search() {
+    let (_tmp, p) = fixture();
+    let out = q(&p, Target::Symbol("userre".into()));
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(
+        lines[0].starts_with("no symbol named \"userre\"; "),
+        "{out}"
+    );
+    // Most used first; unique names stand alone, ready to query.
+    assert_eq!(lines[1], " UserRepo  class UserRepo ←1", "{out}");
+    assert_eq!(
+        lines[2], " UserRepo.find  find(id: string): User ←1",
+        "{out}"
+    );
+    assert!(
+        out.ends_with("(or '<file>#<name>' when it has a path)\n"),
+        "{out}"
+    );
+    // Case-insensitive, and still an error when nothing contains it.
+    assert!(q(&p, Target::Symbol("HELP".into())).contains(" helper  "));
+    let ix = Index::load(&p).unwrap();
+    assert!(query::run(&p, &ix, &Target::Symbol("zzz".into()), Opts::default()).is_err());
+}
+
+#[test]
+fn ambiguous_names_keep_their_path() {
+    // `fmt` is defined in two files, so a bare name wouldn't say which one.
+    let tmp = TempDir::new().unwrap();
+    let d = tmp.path();
+    let p = Project::init(d).unwrap().0;
+    write(
+        &d.join("a/fmt.ts"),
+        "export function fmt() {}\nexport function only() {}",
+    );
+    write(&d.join("b/fmt.ts"), "export function fmt() {}");
+    write(
+        &d.join("main.ts"),
+        "import { fmt, only } from './a/fmt';\nexport function go() { fmt(); only(); }",
+    );
+    caldec::index::run(&p).unwrap();
+    let out = q(&p, Target::File("main.ts".into()));
+    assert!(out.contains("  → only, a/fmt.ts#fmt\n"), "{out}");
+}
+
+#[test]
+fn field_decorators_are_left_out_of_views() {
+    let tmp = TempDir::new().unwrap();
+    let d = tmp.path();
+    let p = Project::init(d).unwrap().0;
+    write(
+        &d.join("cfg.ts"),
+        "export class Cfg {
+  @Meta({ group: 'a)b', description: \"x\" })
+  @IsOptional()
+  PORT: number = 3000;
+  @Get(':id') find(id: string) {}
+}",
+    );
+    caldec::index::run(&p).unwrap();
+    let out = q(&p, Target::File("cfg.ts".into()));
+    assert!(out.contains("\n 2-4 PORT: number\n"), "{out}");
+    // Method decorators carry meaning (routes): kept.
+    assert!(out.contains("@Get(':id') find(id: string)"), "{out}");
+    // The symbol view still has the whole signature.
+    let detail = q(&p, Target::Symbol("Cfg.PORT".into()));
+    assert!(detail.contains("@IsOptional() PORT"), "{detail}");
+}
+
+#[test]
+fn truncated_decorated_fields_show_their_name() {
+    let tmp = TempDir::new().unwrap();
+    let d = tmp.path();
+    let p = Project::init(d).unwrap().0;
+    let long = "x".repeat(300);
+    write(
+        &d.join("cfg.ts"),
+        &format!(
+            "export class Cfg {{\n  @Meta({{ d: '{long}' }})\n  LONG_SETTING_NAME: string;\n}}"
+        ),
+    );
+    caldec::index::run(&p).unwrap();
+    let out = q(&p, Target::File("cfg.ts".into()));
+    assert!(out.contains("\n 2-3 LONG_SETTING_NAME\n"), "{out}");
+}
+
+#[test]
+fn caller_summaries_drill_into_the_dominant_directory_and_all_lists_one_per_line() {
+    let tmp = TempDir::new().unwrap();
+    let d = tmp.path();
+    let p = Project::init(d).unwrap().0;
+    write(&d.join("src/lib/hook.ts"), "export function useThing() {}");
+    // 12 callers under src/modules/a, 6 under src/modules/b, 2 under src/pages.
+    let mut n = 0;
+    for (dir, count) in [
+        ("src/modules/a", 12),
+        ("src/modules/b", 6),
+        ("src/pages", 2),
+    ] {
+        for _ in 0..count {
+            n += 1;
+            write(
+                &d.join(format!("{dir}/c{n}.ts")),
+                &format!(
+                    "import {{ useThing }} from '{}lib/hook';\nexport function c{n}() {{ useThing(); }}",
+                    "../".repeat(dir.matches('/').count())
+                ),
+            );
+        }
+    }
+    caldec::index::run(&p).unwrap();
+    let out = q(&p, Target::Symbol("useThing".into()));
+    // `src/` holds everything and `src/modules/` 18 of 20: split down to a/ and b/.
+    assert!(
+        out.contains(
+            "callers (20): src/modules/a/ 12, src/modules/b/ 6, src/pages/ 2 (--all to list)\n"
+        ),
+        "{out}"
+    );
+    let ix = Index::load(&p).unwrap();
+    let all = query::run(
+        &p,
+        &ix,
+        &Target::Symbol("useThing".into()),
+        Opts { all: true },
+    )
+    .unwrap();
+    assert!(
+        all.contains("callers (20):\n  src/modules/a/c1.ts  c1:2\n"),
+        "{all}"
+    );
+    assert_eq!(
+        all.lines().filter(|l| l.starts_with("  src/")).count(),
+        20,
+        "{all}"
+    );
+}

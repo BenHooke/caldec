@@ -1,0 +1,27 @@
+# Rust build output
+/target
+**/*.rs.bk
+
+# Internal notes (output_formats.md is the public reference)
+/checklist.md
+/how_to_test.md
+/plan.md
+
+# Benchmarks stay internal
+/benchmarks/
+
+# Caldec's own index, if you run it on this repo
+.caldec/
+
+# Editors and OS files
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# Local env and Python caches
+.env
+.env.*
+__pycache__/

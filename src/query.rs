@@ -19,8 +19,12 @@ use crate::project::Project;
 use crate::state::{self, FileState};
 use crate::symbols;
 use anyhow::{Result, bail};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
+
+/// Class hierarchies are followed at most this many levels up.
+const MAX_DEPTH: usize = 8;
 
 /// Lists longer than this are cut off with `+N more`.
 const LIST_MAX: usize = 25;
@@ -50,26 +54,40 @@ pub struct Index {
     outgoing: HashMap<String, Vec<usize>>,
     /// symbol name (`Class.member`) → how many files define it
     name_count: HashMap<String, usize>,
+    /// class id → ids of the classes that directly extend it; built on first use.
+    subclasses: OnceCell<HashMap<String, Vec<String>>>,
 }
 
 impl Index {
     pub fn load(project: &Project) -> Result<Index> {
         let files = state::load(project)?;
-        let Some(edges) = graph::load(project)? else {
-            bail!("no index yet (run `caldec index`)");
-        };
-        let facts = load_facts(project, &files)?;
-        let mut incoming: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut outgoing: HashMap<String, Vec<usize>> = HashMap::new();
-        for (i, e) in edges.iter().enumerate() {
-            incoming.entry(e.to.clone()).or_default().push(i);
-            outgoing.entry(e.from.clone()).or_default().push(i);
-        }
+        // The graph and its lookup maps load on their own thread while the
+        // facts load on the others: on a large project each takes a few
+        // hundred milliseconds of every query.
+        let (graph, facts) = std::thread::scope(|scope| {
+            let graph = scope.spawn(|| -> Result<_> {
+                let Some(edges) = graph::load(project)? else {
+                    bail!("no index yet (run `caldec index`)");
+                };
+                let incoming = positions(edges.iter().map(|e| &e.to));
+                let outgoing = positions(edges.iter().map(|e| &e.from));
+                Ok((edges, incoming, outgoing))
+            });
+            let facts = load_facts(project, &files);
+            (graph.join().expect("graph loader panicked"), facts)
+        });
+        let (edges, incoming, outgoing) = graph?;
+        let facts = facts?;
         let mut name_count: HashMap<String, usize> = HashMap::new();
         for parsed in facts.values() {
             let names: BTreeSet<&str> = parsed.symbols.iter().map(|s| s.name.as_str()).collect();
             for name in names {
-                *name_count.entry(name.to_string()).or_default() += 1;
+                match name_count.get_mut(name) {
+                    Some(n) => *n += 1,
+                    None => {
+                        name_count.insert(name.to_string(), 1);
+                    }
+                }
             }
         }
         Ok(Index {
@@ -79,6 +97,7 @@ impl Index {
             incoming,
             outgoing,
             name_count,
+            subclasses: OnceCell::new(),
         })
     }
 
@@ -109,6 +128,102 @@ impl Index {
     }
 
     /// Other files that reference or call `id` (a symbol).
+    /// The class that `class` (in `file`) extends, as a symbol id: one in
+    /// the same file, or an imported one (`ref` edges point at definitions,
+    /// through re-exports). `None` without a plain named base.
+    fn base_of(&self, file: &str, class: &str) -> Option<String> {
+        let parsed = self.facts.get(file)?;
+        let sig = &parsed
+            .symbols
+            .iter()
+            .find(|s| s.name == class && s.kind == Kind::Class)?
+            .signature;
+        let base = graph::base_class(sig)?;
+        if parsed.symbols.iter().any(|s| s.name == base) {
+            return Some(graph::symbol_id(file, base));
+        }
+        self.edges_from(file)
+            .filter(|e| e.kind == EdgeKind::Ref)
+            .find(|e| e.to.rsplit_once('#').is_some_and(|(_, n)| n == base))
+            .map(|e| e.to.clone())
+    }
+
+    /// `class` and the classes above it, nearest first, as symbol ids.
+    fn ancestry(&self, file: &str, class: &str) -> Vec<String> {
+        let mut chain = vec![graph::symbol_id(file, class)];
+        while chain.len() <= MAX_DEPTH {
+            let last = chain.last().expect("non-empty");
+            let Some((f, c)) = last.split_once('#') else {
+                break;
+            };
+            match self.base_of(f, c) {
+                Some(base) if !chain.contains(&base) => chain.push(base),
+                _ => break,
+            }
+        }
+        chain
+    }
+
+    /// `member` as seen from `class`: its own, or the nearest base class's.
+    fn member_of(&self, file: &str, class: &str, member: &str) -> Option<(&str, &Symbol)> {
+        self.ancestry(file, class).iter().find_map(|id| {
+            let (f, c) = id.split_once('#')?;
+            let (f, parsed) = self.facts.get_key_value(f)?;
+            let name = format!("{c}.{member}");
+            let s = parsed.symbols.iter().find(|s| s.name == name)?;
+            Some((f.as_str(), s))
+        })
+    }
+
+    /// Classes below `class_id`, at any depth, as ids.
+    fn descendants(&self, class_id: &str) -> Vec<&str> {
+        let map = self.subclasses.get_or_init(|| {
+            let mut map: HashMap<String, Vec<String>> = HashMap::new();
+            for (file, parsed) in &self.facts {
+                for s in parsed.symbols.iter().filter(|s| s.kind == Kind::Class) {
+                    if let Some(base) = self.base_of(file, &s.name) {
+                        map.entry(base)
+                            .or_default()
+                            .push(graph::symbol_id(file, &s.name));
+                    }
+                }
+            }
+            map
+        });
+        let mut out: Vec<&str> = Vec::new();
+        let mut todo = vec![class_id];
+        while let Some(id) = todo.pop() {
+            for sub in map.get(id).into_iter().flatten() {
+                if !out.contains(&sub.as_str()) && out.len() < 10_000 {
+                    out.push(sub);
+                    todo.push(sub);
+                }
+            }
+        }
+        out
+    }
+
+    /// Definitions of `method_id`'s member in classes below its class.
+    fn overrides(&self, method_id: &str) -> Vec<(&str, &Symbol)> {
+        let Some((file, name)) = method_id.split_once('#') else {
+            return Vec::new();
+        };
+        let Some((class, member)) = name.split_once('.') else {
+            return Vec::new();
+        };
+        let class_id = graph::symbol_id(file, class);
+        self.descendants(&class_id)
+            .into_iter()
+            .filter_map(|sub| {
+                let (f, c) = sub.split_once('#')?;
+                let (f, parsed) = self.facts.get_key_value(f)?;
+                let name = format!("{c}.{member}");
+                let s = parsed.symbols.iter().find(|s| s.name == name)?;
+                Some((f.as_str(), s))
+            })
+            .collect()
+    }
+
     fn used_in(&self, id: &str, own_file: &str) -> BTreeSet<&str> {
         self.edges_into(id)
             .filter(|e| e.kind != EdgeKind::Import)
@@ -133,6 +248,20 @@ impl Index {
 
 /// Every code file's stored facts, read in parallel (one file each, so on a
 /// large project this is many small reads).
+/// key → the positions it appears at. Allocates each distinct key once.
+fn positions<'a>(keys: impl Iterator<Item = &'a String>) -> HashMap<String, Vec<usize>> {
+    let mut map: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, key) in keys.enumerate() {
+        match map.get_mut(key.as_str()) {
+            Some(v) => v.push(i),
+            None => {
+                map.insert(key.clone(), vec![i]);
+            }
+        }
+    }
+    map
+}
+
 fn load_facts(project: &Project, files: &FileState) -> Result<BTreeMap<String, Parsed>> {
     let paths: Vec<&String> = files.keys().filter(|p| adapter_for(p).is_some()).collect();
     let threads = std::thread::available_parallelism()
@@ -145,8 +274,9 @@ fn load_facts(project: &Project, files: &FileState) -> Result<BTreeMap<String, P
             .map(|part| {
                 scope.spawn(move || {
                     let mut out = Vec::with_capacity(part.len());
+                    let mut reader = project.reader();
                     for path in part {
-                        if let Some(parsed) = symbols::load(project, path)? {
+                        if let Some(parsed) = symbols::load_with(&mut reader, path)? {
                             out.push(((*path).clone(), parsed));
                         }
                     }
@@ -539,13 +669,49 @@ fn callees(ix: &Index, node: &str, file: &str) -> Vec<String> {
 /// What `node` calls, each with the line of its first call, in source
 /// order: `Project.discover:137, src/index.rs#run:140`. A symbol view
 /// shows these so a flow can be followed step by step.
-fn callees_in_order(ix: &Index, node: &str, file: &str) -> Vec<String> {
+/// What `node` calls, in source order. With a `receiver` class (an inherited
+/// method shown for a subclass), calls to methods of the receiver's own
+/// ancestry go to the receiver's version: `this.run()` in a base class runs
+/// the subclass's `run`. Without one, a call to a method that subclasses
+/// override says how many do.
+fn callees_in_order(
+    ix: &Index,
+    node: &str,
+    file: &str,
+    receiver: Option<(&str, &str)>,
+) -> Vec<String> {
+    let ancestry = receiver.map(|(f, c)| ix.ancestry(f, c)).unwrap_or_default();
     let mut calls: Vec<(usize, String)> = ix
         .edges_from(node)
         .filter(|e| e.kind == EdgeKind::Call)
         .map(|e| {
             let line = e.detail.parse().unwrap_or(0);
-            (line, format!("{}:{line}", ix.label(&e.to, file)))
+            let dispatched = receiver.and_then(|(rf, rc)| {
+                let (f, name) = e.to.split_once('#')?;
+                let (class, member) = name.split_once('.')?;
+                ancestry
+                    .contains(&graph::symbol_id(f, class))
+                    .then_some(())?;
+                let (df, ds) = ix.member_of(rf, rc, member)?;
+                Some(graph::symbol_id(df, &ds.name))
+            });
+            let (label, note) = match dispatched {
+                Some(id) => (ix.label(&id, file).to_string(), String::new()),
+                None => {
+                    let n = if receiver.is_none() && e.to.contains('.') {
+                        ix.overrides(&e.to).len()
+                    } else {
+                        0
+                    };
+                    let note = if n > 0 {
+                        format!(" ({})", plural(n, "override"))
+                    } else {
+                        String::new()
+                    };
+                    (ix.label(&e.to, file).to_string(), note)
+                }
+            };
+            (line, format!("{label}:{line}{note}"))
         })
         .collect();
     calls.sort();
@@ -671,11 +837,19 @@ fn cut(sig: &str, max: usize) -> String {
 
 // ---- symbol ----
 
-pub fn symbol(ix: &Index, query: &str, opts: Opts) -> Result<String> {
+pub fn symbol(project: &Project, ix: &Index, query: &str, opts: Opts) -> Result<String> {
     let matches = find_symbols(ix, query);
     match matches[..] {
-        [] => search_symbols(ix, query, opts),
-        [(file, s)] => Ok(symbol_detail(ix, file, s, opts)),
+        [] => {
+            if let Some(out) = inherited(ix, query, opts) {
+                return Ok(out);
+            }
+            match by_path_suffix(project, ix, query, opts)? {
+                Some(out) => Ok(out),
+                None => search_symbols(ix, query, opts),
+            }
+        }
+        [(file, s)] => Ok(symbol_detail(ix, file, s, opts, None)),
         _ => {
             let mut out = format!(
                 "{} symbols match {query:?} (most used first):\n",
@@ -710,32 +884,128 @@ fn used_suffix(used: usize) -> String {
     }
 }
 
-/// No exact match: symbols whose name contains `query`, ignoring case. Ranked
-/// so the likeliest entry points come first: most used, then exported, then
-/// top-level, then shorter names, then path. Errors only if nothing contains
-/// it either.
-fn search_symbols(ix: &Index, query: &str, opts: Opts) -> Result<String> {
-    let needle = query
-        .rsplit_once('#')
-        .map_or(query, |(_, n)| n)
-        .to_lowercase();
-    let hits: Vec<(&str, &Symbol)> = ix
+/// `Class.member` where `member` comes from a base class: the base's
+/// definition, with `this.` calls resolved for `Class` (its overrides).
+fn inherited(ix: &Index, query: &str, opts: Opts) -> Option<String> {
+    let (scope, name) = match query.rsplit_once('#') {
+        Some((f, n)) => (Some(f), n),
+        None => (None, query),
+    };
+    let (class, member) = name.rsplit_once('.')?;
+    let classes: Vec<(&str, &Symbol)> = ix
         .facts
         .iter()
+        .filter(|(f, _)| scope.is_none_or(|s| s == f.as_str()))
         .flat_map(|(f, p)| p.symbols.iter().map(move |s| (f.as_str(), s)))
-        .filter(|(_, s)| !needle.is_empty() && s.name.to_lowercase().contains(&needle))
+        .filter(|(_, s)| s.name == class && s.kind == Kind::Class)
         .collect();
-    if hits.is_empty() {
+    // An ambiguous class name: let the normal search list the candidates.
+    let [(file, _)] = classes[..] else {
+        return None;
+    };
+    let (def_file, def) = ix.member_of(file, class, member)?;
+    let mut out = format!("{name} is inherited; calls below are resolved for {class}:\n");
+    let receiver = (file, class);
+    out.push_str(&symbol_detail(ix, def_file, def, opts, Some(receiver)));
+    Some(out)
+}
+
+/// No exact match: symbols whose name contains `query`, ignoring case and
+/// the `_`, `-` and space separators (`RateLimit` and `api key` find
+/// `rate_limit` and `ApiKey`). Ranked so the likeliest entry points come
+/// first: most used, then exported, then top-level, then shorter names, then
+/// path. Files named like `query` follow (`rate_limit` is a module, not a
+/// symbol). When nothing contains it, two fallbacks before an error:
+/// `Owner.member` with a real `Owner` lists its members, closest first; a
+/// name of several words (`ws_handler`) lists names sharing the most words.
+fn search_symbols(ix: &Index, query: &str, opts: Opts) -> Result<String> {
+    let raw = query.rsplit_once('#').map_or(query, |(_, n)| n);
+    let needle = squash(raw);
+    let all = || {
+        ix.facts
+            .iter()
+            .flat_map(|(f, p)| p.symbols.iter().map(move |s| (f.as_str(), s)))
+    };
+    let stem = |f: &str| {
+        let name = f.rsplit('/').next().unwrap_or(f);
+        squash(name.split('.').next().unwrap_or(name))
+    };
+    // (score, file, symbol): a higher score ranks first, before use counts.
+    let mut hits: Vec<(usize, &str, &Symbol)> = all()
+        .filter(|(_, s)| !needle.is_empty() && squash(&s.name).contains(&needle))
+        .map(|(f, s)| (0, f, s))
+        .collect();
+    // A file named exactly like it is always worth showing; one whose name
+    // merely contains it only when no symbol does.
+    let mut files: Vec<&str> = ix
+        .facts
+        .keys()
+        .map(String::as_str)
+        .filter(|f| {
+            let stem = stem(f);
+            !needle.is_empty() && (stem == needle || (hits.is_empty() && stem.contains(&needle)))
+        })
+        .collect();
+    let mut header = format!(
+        "no symbol named {query:?}; {} contain it (most used first):\n",
+        hits.len()
+    );
+    let mut cap = SEARCH_MAX;
+    let query_words = words(raw);
+    if hits.is_empty() && files.is_empty() {
+        cap = CLOSEST_MAX;
+        let owner = raw
+            .rsplit_once('.')
+            .filter(|(owner, _)| all().any(|(_, s)| s.name == *owner));
+        if let Some((owner, member)) = owner {
+            let member_words = words(member);
+            hits = all()
+                .filter_map(|(f, s)| {
+                    let own = s.name.strip_prefix(owner)?.strip_prefix('.')?;
+                    Some((shared_words(&member_words, own), f, s))
+                })
+                .collect();
+            header = format!(
+                "{owner} has no member {member:?}; its {} members, closest first:\n",
+                hits.len()
+            );
+        } else if query_words.len() > 1 {
+            hits = all()
+                .map(|(f, s)| (shared_words(&query_words, &s.name), f, s))
+                .filter(|(n, _, _)| *n > 0)
+                .collect();
+            files = ix
+                .facts
+                .keys()
+                .map(String::as_str)
+                .filter(|f| query_words.contains(&stem(f)))
+                .collect();
+            header = format!(
+                "no symbol contains {query:?}; {} share its words ({}), most shared first:\n",
+                hits.len(),
+                query_words.join(", ")
+            );
+        }
+    }
+    if hits.is_empty() && files.is_empty() {
         bail!(
-            "no symbol matches {query:?} (try a file or directory, or `caldec query` for an overview)"
+            "no symbol or file matches {query:?} (try a directory, or `caldec query` for an overview)"
         );
     }
-    let mut hits: Vec<(usize, &str, &Symbol)> = hits
+    let mut hits: Vec<(usize, usize, &str, &Symbol)> = hits
         .into_iter()
-        .map(|(f, s)| (ix.used_in(&format!("{f}#{}", s.name), f).len(), f, s))
+        .map(|(score, f, s)| {
+            (
+                score,
+                ix.used_in(&graph::symbol_id(f, &s.name), f).len(),
+                f,
+                s,
+            )
+        })
         .collect();
-    hits.sort_by_key(|(used, f, s)| {
+    hits.sort_by_key(|(score, used, f, s)| {
         (
+            std::cmp::Reverse(*score),
             std::cmp::Reverse(*used),
             !s.exported,
             s.name.contains('.'),
@@ -744,12 +1014,13 @@ fn search_symbols(ix: &Index, query: &str, opts: Opts) -> Result<String> {
             s.lines.0,
         )
     });
-    let shown = if opts.all { hits.len() } else { SEARCH_MAX };
-    let mut out = format!(
-        "no symbol named {query:?}; {} contain it (most used first):\n",
-        hits.len()
-    );
-    for (used, file, s) in hits.iter().take(shown) {
+    let mut out = if hits.is_empty() {
+        format!("no symbol contains {query:?}\n")
+    } else {
+        header
+    };
+    let shown = if opts.all { hits.len() } else { cap };
+    for (_, used, file, s) in hits.iter().take(shown) {
         // Unique names stand alone (`caldec query <name>` finds them).
         let id = graph::symbol_id(file, &s.name);
         let label = ix.label(&id, "");
@@ -757,8 +1028,140 @@ fn search_symbols(ix: &Index, query: &str, opts: Opts) -> Result<String> {
         let _ = writeln!(out, " {label}  {sig}{}", used_suffix(*used));
     }
     out.push_str(&more_line(hits.len(), shown));
-    out.push_str("next: caldec query <name> (or '<file>#<name>' when it has a path)\n");
+    if !files.is_empty() {
+        files.sort_by_key(|f| (f.len(), *f));
+        let shown = if opts.all { files.len() } else { FILES_MAX };
+        let _ = writeln!(
+            out,
+            "files named like it: {}{}",
+            files[..files.len().min(shown)].join(", "),
+            more(files.len(), shown)
+        );
+    }
+    out.push_str(
+        "next: caldec query <name> | <file> (a name needs '<file>#<name>' when it has a path)\n",
+    );
     Ok(out)
+}
+
+/// Entries in a "closest" list, after nothing contained the query.
+const CLOSEST_MAX: usize = 10;
+
+/// How many of `query_words` are words of `name`. Words of 4+ letters also
+/// match a word that extends them by up to two letters, so `handle` finds
+/// `handler` and `task` finds `tasks`, but `call` doesn't find `callers`.
+fn shared_words(query_words: &[String], name: &str) -> usize {
+    let name_words = words(name);
+    let close = |a: &str, b: &str| {
+        let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+        short.len() >= 4 && long.len() - short.len() <= 2 && long.starts_with(short)
+    };
+    query_words
+        .iter()
+        .filter(|q| name_words.iter().any(|n| q == &n || close(q, n)))
+        .count()
+}
+
+/// Files listed after a name search (`--all` lists every one).
+const FILES_MAX: usize = 5;
+
+/// Lowercase, without the separators that differ between naming styles.
+fn squash(s: &str) -> String {
+    s.chars()
+        .filter(|c| !matches!(c, '_' | '-' | ' '))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// The words of a name in any style (`createApiKey`, `api_key`, `api-key`,
+/// `HTTPServer`), lowercase, without repeats. Single letters are dropped.
+fn words(s: &str) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = s.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if !c.is_alphanumeric() {
+            words.push(std::mem::take(&mut cur));
+            continue;
+        }
+        // A new word starts at a lower→upper step (`apiKey`), or at the last
+        // capital of a run followed by lowercase (`HTTPServer` → `http`, `server`).
+        let prev = i.checked_sub(1).map(|j| chars[j]);
+        let next = chars.get(i + 1);
+        if c.is_uppercase()
+            && prev.is_some_and(|p| {
+                p.is_lowercase()
+                    || p.is_ascii_digit()
+                    || (p.is_uppercase() && next.is_some_and(|n| n.is_lowercase()))
+            })
+        {
+            words.push(std::mem::take(&mut cur));
+        }
+        cur.extend(c.to_lowercase());
+    }
+    words.push(cur);
+    let mut out: Vec<String> = Vec::new();
+    for w in words {
+        if w.chars().count() > 1 && !out.contains(&w) {
+            out.push(w);
+        }
+    }
+    out
+}
+
+/// A file or directory named by its last components (`run_importer.py`,
+/// `ws/mod.rs`, `templatetags/`), when it isn't a path from the current
+/// directory or the root. Only for arguments that look like paths (a `/`, or
+/// an extension of an indexed file), so a bare word stays a name search. One
+/// match shows its view; several are listed.
+fn by_path_suffix(
+    project: &Project,
+    ix: &Index,
+    query: &str,
+    opts: Opts,
+) -> Result<Option<String>> {
+    let q = query.trim_start_matches("./").trim_end_matches('/');
+    let has_code_ext = q.rsplit_once('.').is_some_and(|(_, ext)| {
+        ix.facts
+            .keys()
+            .any(|f| f.rsplit_once('.').is_some_and(|(_, e)| e == ext))
+    });
+    if q.is_empty() || query.contains('#') || !(query.contains('/') || has_code_ext) {
+        return Ok(None);
+    }
+    let tail = format!("/{q}");
+    let named = |p: &str| p == q || p.ends_with(&tail);
+    let files: Vec<&str> = ix
+        .facts
+        .keys()
+        .map(String::as_str)
+        .filter(|f| named(f))
+        .collect();
+    let dirs: BTreeSet<&str> = ix
+        .facts
+        .keys()
+        .flat_map(|f| f.match_indices('/').map(move |(i, _)| &f[..i]))
+        .filter(|d| named(d))
+        .collect();
+    match (files.as_slice(), dirs.len()) {
+        ([f], 0) => return file(project, ix, f, opts).map(Some),
+        ([], 1) => return directory(ix, dirs.first().expect("one")).map(Some),
+        ([], 0) => bail!(
+            "no indexed code file or directory ends in {query:?} (`caldec query` lists the directories)"
+        ),
+        _ => {}
+    }
+    let mut all: Vec<String> = files.iter().map(|f| f.to_string()).collect();
+    all.extend(dirs.iter().map(|d| format!("{d}/")));
+    all.sort_by_key(|p| (p.len(), p.clone()));
+    let shown = if opts.all { all.len() } else { LIST_MAX };
+    let mut out = format!("{} paths end in {q:?}:\n", all.len());
+    for p in all.iter().take(shown) {
+        let _ = writeln!(out, " {p}");
+    }
+    out.push_str(&more_line(all.len(), shown));
+    out.push_str("next: caldec query <path>\n");
+    Ok(Some(out))
 }
 
 /// `file#name` exactly; else symbols whose full name is `query`; else members
@@ -783,7 +1186,15 @@ fn find_symbols<'a>(ix: &'a Index, query: &str) -> Vec<(&'a str, &'a Symbol)> {
         .collect()
 }
 
-fn symbol_detail(ix: &Index, file: &str, s: &Symbol, opts: Opts) -> String {
+/// `receiver`: the subclass an inherited method is shown for (see
+/// [`callees_in_order`]).
+fn symbol_detail(
+    ix: &Index,
+    file: &str,
+    s: &Symbol,
+    opts: Opts,
+    receiver: Option<(&str, &str)>,
+) -> String {
     let id = graph::symbol_id(file, &s.name);
     let mut out = String::new();
     let lines = if s.lines.0 == s.lines.1 {
@@ -842,7 +1253,25 @@ fn symbol_detail(ix: &Index, file: &str, s: &Symbol, opts: Opts) -> String {
         let list = files_list(&imported_by, |f| f, |f| f.to_string(), opts);
         let _ = writeln!(out, "{label} ({}):{list}", imported_by.len());
     }
-    let calls = callees_in_order(ix, &id, file);
+    if s.kind == Kind::Method && receiver.is_none() {
+        let overrides: Vec<String> = ix
+            .overrides(&id)
+            .into_iter()
+            .map(|(f, m)| {
+                let mid = graph::symbol_id(f, &m.name);
+                format!("{} :{}", ix.label(&mid, file), m.lines.0)
+            })
+            .collect();
+        if !overrides.is_empty() {
+            let _ = writeln!(
+                out,
+                "overridden in ({}): {}",
+                overrides.len(),
+                capped(&overrides)
+            );
+        }
+    }
+    let calls = callees_in_order(ix, &id, file, receiver);
     if !calls.is_empty() {
         let _ = writeln!(out, "calls ({}): {}", calls.len(), capped(&calls));
     }
@@ -890,7 +1319,7 @@ pub fn run(project: &Project, ix: &Index, target: &Target, opts: Opts) -> Result
         Target::Overview => Ok(overview(ix)),
         Target::Directory(d) => directory(ix, d),
         Target::File(f) => file(project, ix, f, opts),
-        Target::Symbol(q) => symbol(ix, q, opts),
+        Target::Symbol(q) => symbol(project, ix, q, opts),
     }
 }
 

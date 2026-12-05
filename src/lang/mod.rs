@@ -141,6 +141,48 @@ pub struct Parsed {
     pub error_lines: Vec<usize>,
 }
 
+/// What resolving *other* files reads from a file's facts: its symbols
+/// (names, kinds, exports, signatures for base classes), imports and
+/// re-exports, export aliases, member types and default export. Not line
+/// numbers, byte offsets or calls. Two parses with the same interface resolve
+/// every dependent identically, so an edit that keeps it (a changed function
+/// body) only needs the edited file itself re-resolved.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Interface<'a> {
+    symbols: Vec<(&'a str, Kind, bool, &'a str)>,
+    imports: Vec<(&'a str, &'a [ImportName], bool, bool)>,
+    export_aliases: &'a [ExportAlias],
+    member_types: &'a [MemberType],
+    default_export: Option<&'a str>,
+}
+
+impl Parsed {
+    pub fn interface(&self) -> Interface<'_> {
+        Interface {
+            symbols: self
+                .symbols
+                .iter()
+                .map(|s| (s.name.as_str(), s.kind, s.exported, s.signature.as_str()))
+                .collect(),
+            imports: self
+                .imports
+                .iter()
+                .map(|i| {
+                    (
+                        i.source.as_str(),
+                        i.names.as_slice(),
+                        i.reexport,
+                        i.type_only,
+                    )
+                })
+                .collect(),
+            export_aliases: &self.export_aliases,
+            member_types: &self.member_types,
+            default_export: self.default_export.as_deref(),
+        }
+    }
+}
+
 /// Where an import specifier points.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Resolved {

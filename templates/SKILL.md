@@ -32,7 +32,7 @@ in `.caldec/`, so it's safe in read-only tasks.
 | What's in this folder? | `caldec query <dir>/` |
 | What does this file define, import, and who uses it? | `caldec query <file>` |
 | Where is X defined, what calls it, what does it call? | `caldec query <symbol>` |
-| Don't know the exact name | `caldec query <fragment>` (substring search, most used first) |
+| Don't know the exact name | `caldec query <fragment>` (substring search ignoring case and `_`/`-`, most used first; a bare file name like `user.service.ts` works too) |
 | How does feature X work / trace a flow | `caldec query <entry symbol>`, follow `calls` and `callers` |
 | What breaks if I change X? | `caldec query <symbol>`, then grep for the name |
 | Config values, env vars, string literals, comments, docs, other languages | Grep / Read directly (Caldec doesn't index text) |

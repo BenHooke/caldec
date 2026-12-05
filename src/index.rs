@@ -8,7 +8,9 @@ use crate::state::{self, Change, FileState};
 use crate::symbols;
 use crate::walk::walk;
 use anyhow::{Context, Result};
+use std::collections::HashSet;
 use std::fs;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub struct Scan {
     pub current: FileState,
@@ -51,6 +53,7 @@ pub struct Report {
 /// Order matters for crash safety: symbol files are written first and the
 /// file state last, so an interrupted run is simply redone next time.
 pub fn run(project: &Project) -> Result<Report> {
+    project.ensure_ignored()?;
     let scan = scan(project)?;
     let full = !symbols::is_current(project)?;
 
@@ -88,28 +91,36 @@ pub fn run(project: &Project) -> Result<Report> {
             symbols::remove(project, path)?;
         }
     }
-    for path in to_parse {
-        let Some(adapter) = adapter_for(path) else {
-            continue;
-        };
-        let source =
-            fs::read(project.root().join(path)).with_context(|| format!("cannot read {path}"))?;
-        let parsed = adapter
-            .parse(path, &source)
-            .with_context(|| format!("{} failed on {path}", adapter.name()))?;
-        if !parsed.error_lines.is_empty() {
-            report
-                .warnings
-                .push(syntax_warning(path, &parsed.error_lines));
+    // Modified files whose interface didn't change: their dependents keep
+    // their resolution (see `Parsed::interface`).
+    let mut quiet: HashSet<&str> = HashSet::new();
+    let modified: HashSet<&str> = scan
+        .changes
+        .iter()
+        .filter_map(|c| match c {
+            Change::Modified(p) => Some(p.as_str()),
+            _ => None,
+        })
+        .collect();
+    // Parsing is most of a cold index, and files parse independently.
+    for (path, parsed) in to_parse
+        .iter()
+        .zip(parse_all(project, &to_parse, full, &modified)?)
+    {
+        let Some(parsed) = parsed else { continue };
+        if let Some(lines) = parsed.error_lines {
+            report.warnings.push(syntax_warning(path, &lines));
         }
-        symbols::save(project, path, &parsed)?;
+        if parsed.quiet {
+            quiet.insert(path);
+        }
         report.parsed += 1;
-        report.symbols += parsed.symbols.len();
+        report.symbols += parsed.symbols;
     }
 
     // Only files affected by the changes are re-resolved (see `graph::update`).
     if full || !scan.changes.is_empty() || !graph::is_built(project)? {
-        let stats = graph::update(project, &scan.current, &scan.changes, full)?;
+        let stats = graph::update(project, &scan.current, &scan.changes, &quiet, full)?;
         report.warnings.extend(stats.warnings.iter().cloned());
         report.graph = Some(stats);
     }
@@ -131,6 +142,75 @@ pub fn run(project: &Project) -> Result<Report> {
         state::save(project, &scan.current)?;
     }
     Ok(report)
+}
+
+/// What parsing one file left to report; its facts are already saved.
+struct ParsedFile {
+    symbols: usize,
+    error_lines: Option<Vec<usize>>,
+    /// Modified, with the same interface as before (see `Parsed::interface`).
+    quiet: bool,
+}
+
+/// Parse and save `paths` on all cores; `None` for files no adapter handles.
+/// Results are in `paths` order.
+fn parse_all(
+    project: &Project,
+    paths: &[&str],
+    full: bool,
+    modified: &HashSet<&str>,
+) -> Result<Vec<Option<ParsedFile>>> {
+    let one = |path: &str| -> Result<Option<ParsedFile>> {
+        let Some(adapter) = adapter_for(path) else {
+            return Ok(None);
+        };
+        let source =
+            fs::read(project.root().join(path)).with_context(|| format!("cannot read {path}"))?;
+        let parsed = adapter
+            .parse(path, &source)
+            .with_context(|| format!("{} failed on {path}", adapter.name()))?;
+        let quiet = !full
+            && modified.contains(path)
+            && symbols::load(project, path)?
+                .is_some_and(|old| old.interface() == parsed.interface());
+        symbols::save(project, path, &parsed)?;
+        Ok(Some(ParsedFile {
+            symbols: parsed.symbols.len(),
+            error_lines: (!parsed.error_lines.is_empty()).then(|| parsed.error_lines.clone()),
+            quiet,
+        }))
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .min(16)
+        .min(paths.len().max(1));
+    if threads <= 1 {
+        return paths.iter().map(|p| one(p)).collect();
+    }
+    // Workers take the next file from a shared counter, so one slow file
+    // doesn't hold up a whole chunk.
+    let next = AtomicUsize::new(0);
+    let mut results: Vec<(usize, Result<Option<ParsedFile>>)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut out = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(path) = paths.get(i) else { break };
+                        out.push((i, one(path)));
+                    }
+                    out
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().expect("parser thread panicked"))
+            .collect()
+    });
+    results.sort_by_key(|(i, _)| *i);
+    results.into_iter().map(|(_, r)| r).collect()
 }
 
 /// Lists at most this many error lines in a syntax warning.

@@ -59,44 +59,67 @@ pub fn scan(project: &Project, files: &[String], previous: &FileState) -> Result
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
+    // A stat per file (and a hash per changed one), on all cores.
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .min(16);
+    let chunk = files.len().div_ceil(threads).max(1);
+    let parts: Vec<Result<Vec<(String, FileRecord)>>> = std::thread::scope(|scope| {
+        let workers: Vec<_> = files
+            .chunks(chunk)
+            .map(|part| {
+                scope.spawn(move || {
+                    part.iter()
+                        .map(|rel| Ok((rel.clone(), record(project, rel, previous, now)?)))
+                        .collect()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|w| w.join().expect("scan thread panicked"))
+            .collect()
+    });
     let mut state = FileState::new();
-    for rel in files {
-        let path = project.root().join(rel);
-        let meta = fs::symlink_metadata(&path)
-            .with_context(|| format!("cannot inspect {}", path.display()))?;
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos());
-        // Too recent to trust next time: store "unknown" so it's re-hashed.
-        let mtime_ns = if mtime == 0 || now.saturating_sub(mtime) < RACY_NS {
-            0
-        } else {
-            u64::try_from(mtime).unwrap_or(0)
-        };
-        if let Some(prev) = previous.get(rel)
-            && prev.mtime_ns != 0
-            && prev.mtime_ns == mtime_ns
-            && prev.size == meta.len()
-        {
-            state.insert(rel.clone(), prev.clone());
-            continue;
-        }
-        let mut f = File::open(&path).with_context(|| format!("cannot open {}", path.display()))?;
-        let mut hasher = blake3::Hasher::new();
-        let size = std::io::copy(&mut f, &mut hasher)
-            .with_context(|| format!("cannot read {}", path.display()))?;
-        state.insert(
-            rel.clone(),
-            FileRecord {
-                hash: hasher.finalize().to_hex().to_string(),
-                size,
-                mtime_ns,
-            },
-        );
+    for part in parts {
+        state.extend(part?);
     }
     Ok(state)
+}
+
+/// `rel`'s record: the previous one if its size and modification time still
+/// match, else a fresh hash.
+fn record(project: &Project, rel: &str, previous: &FileState, now: u128) -> Result<FileRecord> {
+    let path = project.root().join(rel);
+    let meta = fs::symlink_metadata(&path)
+        .with_context(|| format!("cannot inspect {}", path.display()))?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    // Too recent to trust next time: store "unknown" so it's re-hashed.
+    let mtime_ns = if mtime == 0 || now.saturating_sub(mtime) < RACY_NS {
+        0
+    } else {
+        u64::try_from(mtime).unwrap_or(0)
+    };
+    if let Some(prev) = previous.get(rel)
+        && prev.mtime_ns != 0
+        && prev.mtime_ns == mtime_ns
+        && prev.size == meta.len()
+    {
+        return Ok(prev.clone());
+    }
+    let mut f = File::open(&path).with_context(|| format!("cannot open {}", path.display()))?;
+    let mut hasher = blake3::Hasher::new();
+    let size = std::io::copy(&mut f, &mut hasher)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    Ok(FileRecord {
+        hash: hasher.finalize().to_hex().to_string(),
+        size,
+        mtime_ns,
+    })
 }
 
 /// Load the last saved state. Empty if the project has never been indexed.

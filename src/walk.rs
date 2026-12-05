@@ -1,7 +1,9 @@
 //! Boundary-aware discovery of the files that belong to a project.
 
 use crate::project::{MARKER, Project, is_project_root};
-use ignore::WalkBuilder;
+use ignore::{DirEntry, WalkBuilder, WalkState};
+use std::path::Path;
+use std::sync::Mutex;
 
 #[derive(Debug, Default)]
 pub struct Walk {
@@ -9,6 +11,48 @@ pub struct Walk {
     pub files: Vec<String>,
     /// Entries that couldn't be read or represented, with the reason.
     pub warnings: Vec<String>,
+}
+
+/// One walker thread's findings, merged into the shared [`Walk`] when the
+/// thread finishes (on drop).
+struct Collector<'a> {
+    root: &'a Path,
+    walk: Walk,
+    into: &'a Mutex<Walk>,
+}
+
+impl Collector<'_> {
+    fn add(&mut self, entry: Result<DirEntry, ignore::Error>) {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                self.walk.warnings.push(e.to_string());
+                return;
+            }
+        };
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            return;
+        }
+        let rel = entry
+            .path()
+            .strip_prefix(self.root)
+            .expect("walk stays under root");
+        match rel.to_str() {
+            Some(s) if !s.contains(['\n', '\t']) => self.walk.files.push(s.replace('\\', "/")),
+            _ => self
+                .walk
+                .warnings
+                .push(format!("skipped unrepresentable path {}", rel.display())),
+        }
+    }
+}
+
+impl Drop for Collector<'_> {
+    fn drop(&mut self) {
+        let mut into = self.into.lock().expect("walk collector poisoned");
+        into.files.append(&mut self.walk.files);
+        into.warnings.append(&mut self.walk.warnings);
+    }
 }
 
 /// List every regular file that belongs to `project`.
@@ -20,9 +64,11 @@ pub struct Walk {
 ///   root or the user's global gitignore, so results depend only on the project.
 pub fn walk(project: &Project) -> Walk {
     let root = project.root().to_path_buf();
-    let mut out = Walk::default();
 
-    let walker = WalkBuilder::new(&root)
+    // Directories are read on all cores: on a large project the walk was most
+    // of a no-op refresh (and so of every query).
+    let found = Mutex::new(Walk::default());
+    WalkBuilder::new(&root)
         .hidden(false)
         .follow_links(false)
         .parents(false)
@@ -39,31 +85,23 @@ pub fn walk(project: &Project) -> Walk {
             let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
             !(is_dir && is_project_root(entry.path()))
         })
-        .build();
-
-    for entry in walker {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(e) => {
-                out.warnings.push(e.to_string());
-                continue;
-            }
-        };
-        if !entry.file_type().is_some_and(|t| t.is_file()) {
-            continue;
-        }
-        let rel = entry
-            .path()
-            .strip_prefix(&root)
-            .expect("walk stays under root");
-        match rel.to_str() {
-            Some(s) if !s.contains(['\n', '\t']) => out.files.push(s.replace('\\', "/")),
-            _ => out
-                .warnings
-                .push(format!("skipped unrepresentable path {}", rel.display())),
-        }
-    }
+        .build_parallel()
+        .run(|| {
+            // Each worker collects on its own and hands over once, at the end.
+            let mut mine = Collector {
+                root: &root,
+                walk: Walk::default(),
+                into: &found,
+            };
+            Box::new(move |entry| {
+                mine.add(entry);
+                WalkState::Continue
+            })
+        });
+    let mut out = found.into_inner().expect("walk collector poisoned");
 
     out.files.sort();
+    // Threads finish in any order.
+    out.warnings.sort();
     out
 }

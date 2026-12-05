@@ -160,6 +160,27 @@ fn write_internal_refuses_symlinked_dirs() {
 }
 
 #[test]
+fn bulk_reader_refuses_symlinks_like_read_internal() {
+    let tmp = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    write(&outside.path().join("secret"), "outside");
+    let p = init(tmp.path());
+    p.write_internal("index/files/a/one", b"1").unwrap();
+    p.write_internal("index/files/a/two", b"2").unwrap();
+    symlink(outside.path(), p.caldec_dir().join("index/files/link")).unwrap();
+    symlink(outside.path().join("secret"), p.caldec_dir().join("index/files/a/three")).unwrap();
+
+    let mut reader = p.reader();
+    // A directory checked once serves later reads...
+    assert_eq!(reader.read("index/files/a/one").unwrap().unwrap(), b"1");
+    assert_eq!(reader.read("index/files/a/two").unwrap().unwrap(), b"2");
+    // ...but a symlinked directory or file is still refused, every time.
+    assert!(reader.read("index/files/link/secret").is_err());
+    assert!(reader.read("index/files/a/three").is_err());
+    assert!(reader.read("index/files/a/missing").unwrap().is_none());
+}
+
+#[test]
 fn write_internal_refuses_symlinked_target() {
     let tmp = TempDir::new().unwrap();
     let outside = TempDir::new().unwrap();

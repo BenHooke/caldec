@@ -178,7 +178,7 @@ fn missing_or_corrupt_dependency_record() {
     );
 
     // A damaged record is reported, not silently trusted.
-    p.write_internal("index/deps", b"caldec-deps 1\nzzz\n")
+    p.write_internal("index/deps", b"caldec-deps 2\nzzz\n")
         .unwrap();
     write(&tmp.path().join("src/leaf.ts"), "export const leaf = 9;");
     let err = index::run(&p).unwrap_err();
@@ -188,22 +188,32 @@ fn missing_or_corrupt_dependency_record() {
 #[test]
 fn deps_format_roundtrips() {
     let mut deps = Deps::default();
-    deps.files.insert(
-        "src/a.ts".into(),
-        FileDeps {
-            unresolved: 2,
-            deps: ["src/b.ts".to_string(), "src/c".to_string()].into(),
-        },
-    );
-    deps.files.insert("src/lone.ts".into(), FileDeps::default());
+    let file_deps = |unresolved, keys: &[&str]| FileDeps {
+        unresolved,
+        deps: keys.iter().map(|k| k.to_string()).collect(),
+    };
+    deps.insert("src/a.ts".into(), file_deps(2, &["src/b", "src/c"]));
+    deps.insert("src/z.ts".into(), file_deps(0, &["src/c", "src/old"]));
+    // Replaced: `src/old` is no longer used by any file, so it isn't written.
+    deps.insert("src/z.ts".into(), file_deps(0, &["src/c"]));
+    deps.insert("src/lone.ts".into(), FileDeps::default());
     deps.configs.insert("tsconfig.json".into());
     deps.warnings
         .push("tsconfig.json: not valid JSON (x)".into());
     let text = graph::serialize_deps(&deps);
-    assert_eq!(graph::parse_deps(&text).unwrap(), deps);
+    assert!(
+        text.starts_with("caldec-deps 2\nk\tsrc/b\nk\tsrc/c\nf\tsrc/a.ts\t2\t0\t1\n"),
+        "{text}"
+    );
+    assert!(!text.contains("src/old"), "{text}");
+    let back = graph::parse_deps(&text).unwrap();
+    assert_eq!(back, deps);
+    assert_eq!(back.keys("src/z.ts").unwrap(), ["src/c"].into());
     assert!(graph::parse_deps("nope\n").is_err());
-    assert!(graph::parse_deps("caldec-deps 1\nf\tonly-file\n").is_err());
-    assert!(graph::parse_deps("caldec-deps 1\nf\ta.ts\tNaN\n").is_err());
+    assert!(graph::parse_deps("caldec-deps 2\nf\tonly-file\n").is_err());
+    assert!(graph::parse_deps("caldec-deps 2\nf\ta.ts\tNaN\n").is_err());
+    // Key numbers must refer to a key listed before them.
+    assert!(graph::parse_deps("caldec-deps 2\nf\ta.ts\t0\t0\n").is_err());
 }
 
 /// Deterministic pseudo-random edits across a small generated project; the
@@ -330,4 +340,38 @@ fn graph_from_an_older_resolver_is_rebuilt() {
     let g = r.graph.expect("graph rebuilt");
     assert_eq!((g.resolved, g.files), (1, 1));
     assert!(caldec::index::run(&p).unwrap().graph.is_none());
+}
+
+#[test]
+fn body_edits_leave_dependents_alone() {
+    let tmp = TempDir::new().unwrap();
+    let d = tmp.path();
+    let p = Project::init(d).unwrap().0;
+    write(
+        &d.join("src/hub.ts"),
+        "export function hub(a: number) {\n  return a;\n}\n",
+    );
+    for i in 0..5 {
+        write(
+            &d.join(format!("src/user{i}.ts")),
+            "import { hub } from './hub';\nexport function use() { return hub(1); }\n",
+        );
+    }
+    index_and_check(&p);
+
+    // Only the body (and line numbers) change: only the hub is re-resolved.
+    write(
+        &d.join("src/hub.ts"),
+        "// a comment moves every line\nexport function hub(a: number) {\n  return a + 1;\n}\n",
+    );
+    let stats = index_and_check(&p);
+    assert_eq!(stats.resolved, 1, "{stats:?}");
+
+    // A new export changes what dependents can see: they're re-resolved too.
+    write(
+        &d.join("src/hub.ts"),
+        "export function hub(a: number) {\n  return a;\n}\nexport const extra = 1;\n",
+    );
+    let stats = index_and_check(&p);
+    assert_eq!(stats.resolved, 6, "{stats:?}");
 }

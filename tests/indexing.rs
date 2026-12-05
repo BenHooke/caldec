@@ -305,3 +305,17 @@ fn symbols_command_prints_stored_symbols() {
     );
     assert!(!ok && err.contains("outside the project"), "{err}");
 }
+
+#[test]
+fn index_dir_is_hidden_from_git_and_search_tools() {
+    // Otherwise an agent's grep for a symbol also hits the index files.
+    let tmp = TempDir::new().unwrap();
+    let p = Project::init(tmp.path()).unwrap().0;
+    let caldec = tmp.path().join(".caldec");
+    std::fs::remove_file(caldec.join(".gitignore")).ok(); // as before this existed
+    index::run(&p).unwrap();
+    for name in [".gitignore", ".ignore"] {
+        let text = std::fs::read_to_string(caldec.join(name)).unwrap();
+        assert!(text.lines().any(|l| l == "*"), "{name}: {text}");
+    }
+}

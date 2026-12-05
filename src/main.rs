@@ -46,6 +46,9 @@ enum Command {
         /// List every entry instead of summarizing long lists by directory
         #[arg(long)]
         all: bool,
+        /// Accepted out of grep habit: name searches already ignore case
+        #[arg(short = 'i', long = "ignore-case", hide = true)]
+        _ignore_case: bool,
     },
     /// Print the graph edges into and out of a file and its symbols
     Graph {
@@ -133,12 +136,13 @@ fn run(cli: Cli) -> Result<()> {
             target,
             no_refresh,
             all,
+            _ignore_case,
         } => {
             let project = Project::discover(&cwd)?;
             if !no_refresh {
                 // Cheap when nothing changed, and keeps answers current.
                 let r = index::run(&project)?;
-                warn(&r.warnings);
+                warn_brief(&r.warnings);
             }
             let target = query::target(&project, &cwd, target.as_deref())?;
             let ix = query::Index::load(&project)?;
@@ -170,6 +174,21 @@ fn project_relative(project: &Project, cwd: &Path, arg: &Path) -> Result<String>
 fn warn(warnings: &[String]) {
     for w in warnings {
         eprintln!("warning: {w}");
+    }
+}
+
+/// Warnings shown by a query's implicit refresh. Agents read stderr with the
+/// answer, and a large refresh (after an upgrade or a pull) can warn about
+/// hundreds of files; a few lines say the same.
+const QUERY_WARNINGS_MAX: usize = 3;
+
+fn warn_brief(warnings: &[String]) {
+    warn(&warnings[..warnings.len().min(QUERY_WARNINGS_MAX)]);
+    if warnings.len() > QUERY_WARNINGS_MAX {
+        eprintln!(
+            "warning: +{} more like these",
+            warnings.len() - QUERY_WARNINGS_MAX
+        );
     }
 }
 

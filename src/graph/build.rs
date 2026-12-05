@@ -20,9 +20,25 @@ const MAX_REEXPORT_DEPTH: usize = 8;
 pub struct FileDeps {
     /// Import statements in this file that didn't resolve.
     pub unresolved: usize,
-    /// Paths whose facts were read or whose existence was checked. If any of
-    /// them is added, modified, deleted or renamed, this file is re-resolved.
+    /// Paths whose facts were read or whose existence was checked, as
+    /// [`dep_key`]s. If a file with one of these keys is added, modified,
+    /// deleted or renamed, this file is re-resolved.
     pub deps: BTreeSet<String>,
+}
+
+/// The key a dependency is recorded under: the path without the extensions
+/// of its file name (`src/a/index.d.ts` → `src/a/index`). Resolvers probe one
+/// name with many extensions (`.ts`, `.tsx`, `.d.ts`, `/index.ts`, …), which
+/// made the record of a large monorepo hundreds of MB; one key per name keeps
+/// it small. A change to any file with that name re-resolves the dependent:
+/// sometimes more often than needed, never less.
+pub fn dep_key(path: &str) -> &str {
+    let name = path.rfind('/').map_or(0, |i| i + 1);
+    // From the first dot after the name's first character (so `.env` stays).
+    match path.get(name + 1..).and_then(|rest| rest.find('.')) {
+        Some(i) => &path[..name + 1 + i],
+        None => path,
+    }
 }
 
 /// Result of resolving a set of files.
@@ -69,8 +85,9 @@ pub fn compute(project: &Project, files: &FileState, targets: &[&str]) -> Result
         if let Some(parsed) = b.facts(path) {
             b.file(path, &parsed);
         }
-        let mut deps = tracked.take_seen();
-        deps.remove(path);
+        let mut seen = tracked.take_seen();
+        seen.remove(path);
+        let deps = seen.iter().map(|p| dep_key(p).to_string()).collect();
         let unresolved = b.unresolved - before;
         per_file.insert(path.to_string(), FileDeps { unresolved, deps });
     }

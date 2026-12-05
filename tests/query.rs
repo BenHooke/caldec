@@ -180,7 +180,8 @@ fn symbol_lookup_forms() {
     let ix = Index::load(&p).unwrap();
     let err = query::run(&p, &ix, &Target::Symbol("nope".into()), Opts::default()).unwrap_err();
     assert!(
-        err.to_string().contains("no symbol matches \"nope\""),
+        err.to_string()
+            .contains("no symbol or file matches \"nope\""),
         "{err}"
     );
 }
@@ -363,13 +364,144 @@ fn unknown_names_fall_back_to_a_substring_search() {
         "{out}"
     );
     assert!(
-        out.ends_with("(or '<file>#<name>' when it has a path)\n"),
+        out.ends_with("(a name needs '<file>#<name>' when it has a path)\n"),
         "{out}"
     );
     // Case-insensitive, and still an error when nothing contains it.
     assert!(q(&p, Target::Symbol("HELP".into())).contains(" helper  "));
     let ix = Index::load(&p).unwrap();
     assert!(query::run(&p, &ix, &Target::Symbol("zzz".into()), Opts::default()).is_err());
+}
+
+#[test]
+fn name_search_ignores_separators_and_finds_modules() {
+    let (_tmp, p) = fixture();
+    // `user_repo` and `user repo` are how an agent might spell `UserRepo`.
+    for spelling in ["user_repo", "user repo", "USER-REPO"] {
+        let out = q(&p, Target::Symbol(spelling.into()));
+        assert!(
+            out.contains(" UserRepo  class UserRepo"),
+            "{spelling}: {out}"
+        );
+    }
+    // A module name isn't a symbol, but its file is the answer.
+    let out = q(&p, Target::Symbol("service".into()));
+    assert!(out.contains("files named like it: src/service.ts"), "{out}");
+}
+
+#[test]
+fn near_misses_list_the_closest_names() {
+    let (_tmp, p) = fixture();
+    // A real owner with a missing member: its members, closest first.
+    let out = q(&p, Target::Symbol("UserRepo.findUser".into()));
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        lines[0], "UserRepo has no member \"findUser\"; its 2 members, closest first:",
+        "{out}"
+    );
+    assert!(lines[1].starts_with(" UserRepo.find "), "{out}");
+    // Several words, none containing the whole: names sharing the most words.
+    let out = q(&p, Target::Symbol("load_user_record".into()));
+    assert!(
+        out.starts_with("no symbol contains \"load_user_record\"; "),
+        "{out}"
+    );
+    assert!(out.contains(" UserRepo.load "), "{out}");
+    // `help` stands for `helper`; `hel` is too short to stand for anything.
+    assert!(q(&p, Target::Symbol("help_me".into())).contains(" helper "));
+    let ix = Index::load(&p).unwrap();
+    assert!(query::run(&p, &ix, &Target::Symbol("hel_me".into()), Opts::default()).is_err());
+}
+
+#[test]
+fn partial_paths_resolve_to_files_and_directories() {
+    let (_tmp, p) = fixture();
+    let out = q(&p, Target::Symbol("user.ts".into()));
+    assert!(out.starts_with("src/models/user.ts: "), "{out}");
+    let out = q(&p, Target::Symbol("models/".into()));
+    assert!(out.starts_with("src/models/ "), "{out}");
+    let ix = Index::load(&p).unwrap();
+    let err = query::run(
+        &p,
+        &ix,
+        &Target::Symbol("lib/user.ts".into()),
+        Opts::default(),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("no indexed code file or directory ends in"),
+        "{err}"
+    );
+    // Through the CLI, with grep's `-i` accepted out of habit.
+    let (ok, out, err) = caldec(p.root(), &["query", "-i", "util.ts"]);
+    assert!(ok && out.starts_with("src/util.ts: "), "{out}{err}");
+}
+
+#[test]
+fn inherited_methods_dispatch_to_the_subclass() {
+    let tmp = TempDir::new().unwrap();
+    let d = tmp.path();
+    let p = Project::init(d).unwrap().0;
+    write(
+        &d.join("src/base.ts"),
+        "export abstract class Runner {
+  execute() { this.check(); return this.run(); }
+  protected check() {}
+  protected abstract run(): number;
+}",
+    );
+    write(
+        &d.join("src/one.ts"),
+        "import { Runner } from './base';
+export class OneRunner extends Runner {
+  protected run() { return 1; }
+}
+export class LoudRunner extends OneRunner {
+  protected check() {}
+}",
+    );
+    index::run(&p).unwrap();
+
+    // An inherited method, seen from a subclass: `this.` calls go to its overrides.
+    let out = q(&p, Target::Symbol("LoudRunner.execute".into()));
+    assert!(
+        out.starts_with("LoudRunner.execute is inherited; calls below are resolved for LoudRunner:\nsrc/base.ts#Runner.execute :2\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("calls (2): LoudRunner.check:2, OneRunner.run:2"),
+        "{out}"
+    );
+
+    // The base method lists its overrides, and calls to it say they exist.
+    let out = q(&p, Target::Symbol("Runner.run".into()));
+    assert!(out.contains("overridden in (1): OneRunner.run :3"), "{out}");
+    let out = q(&p, Target::Symbol("Runner.execute".into()));
+    assert!(
+        out.contains("Runner.check:2 (1 override), Runner.run:2 (1 override)"),
+        "{out}"
+    );
+}
+
+#[test]
+fn python_subclasses_dispatch_too() {
+    let tmp = TempDir::new().unwrap();
+    let d = tmp.path();
+    let p = Project::init(d).unwrap().0;
+    write(
+        &d.join("app/base.py"),
+        "class Job:\n    def start(self):\n        return self.work()\n\n    def work(self):\n        raise NotImplementedError\n",
+    );
+    write(
+        &d.join("app/jobs.py"),
+        "from app.base import Job\n\n\nclass Email(Job):\n    def work(self):\n        return 1\n",
+    );
+    index::run(&p).unwrap();
+    let out = q(&p, Target::Symbol("Email.start".into()));
+    assert!(out.contains("calls (1): Email.work:3"), "{out}");
+    let out = q(&p, Target::Symbol("Job.work".into()));
+    assert!(out.contains("overridden in (1): Email.work :5"), "{out}");
 }
 
 #[test]

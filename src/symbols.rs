@@ -2,7 +2,7 @@
 //! symbols, imports, call sites, and the default export.
 
 use crate::lang::{Call, ExportAlias, Import, ImportName, Kind, MemberType, Parsed, Symbol};
-use crate::project::Project;
+use crate::project::{InternalReader, Project};
 use anyhow::{Context, Result, bail};
 
 const HEADER: &str = "caldec-sym 3";
@@ -21,7 +21,12 @@ pub fn save(project: &Project, source: &str, parsed: &Parsed) -> Result<()> {
 /// Stored facts for `source`, or `None` if it isn't indexed.
 /// `error_lines` is always empty: it isn't persisted.
 pub fn load(project: &Project, source: &str) -> Result<Option<Parsed>> {
-    let Some(bytes) = project.read_internal(&sym_path(source))? else {
+    load_with(&mut project.reader(), source)
+}
+
+/// [`load`] through a shared reader, for loading many files.
+pub fn load_with(reader: &mut InternalReader, source: &str) -> Result<Option<Parsed>> {
+    let Some(bytes) = reader.read(&sym_path(source))? else {
         return Ok(None);
     };
     let text = String::from_utf8(bytes).context("symbol file is not UTF-8")?;

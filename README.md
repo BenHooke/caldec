@@ -7,24 +7,39 @@ in a fraction of the tokens that grepping and reading files would take.
 
 **Languages:** TypeScript, Rust and Python today, with more to come.
 
-**Early benchmark.** On [twentyhq/twenty](https://github.com/twentyhq/twenty)
-(a large TypeScript monorepo, ~42k files), fresh Claude Code agents
-answered 7 code-exploration questions with and without Caldec, 5 runs each.
-With Caldec, Claude Sonnet used **42% less spend, 67% fewer tool calls**, with
-the same accuracy (100%); Claude Haiku saved a more modest 10%. On three
-smaller Rust repos (12 questions), Sonnet used 35% less and Haiku 22% less,
-and on three Python repos (12 questions) 29% and 16% less, with accuracy
-about the same throughout. Treat this as a promising early signal, not a
-guarantee: it's a handful of repos, a small set of read-only tasks, and
-results vary from run to run. Your mileage will vary with your
-codebase, model and task.
-
 > **Status: early development.**
 > - **Supported languages:** TypeScript (`.ts`, `.tsx`, `.mts`, `.cts`), Rust (`.rs`) and Python (`.py`, `.pyi`). Files in other languages are tracked but not yet indexed.
 > - **Read-only** toward your code. It writes only its own `.caldec/` folder and,
 >   on `caldec init`, an `AGENTS.md` section and `.claude/skills/caldec/SKILL.md`
 >   (skip those with `--no-agent-files`).
 > - Formats and commands may change without notice. Output reference: [`output_formats.md`](output_formats.md).
+
+## Early benchmarks
+
+Fresh Claude Code agents answered the same code-exploration questions with
+and without Caldec, 5 runs each (900 runs in all, December 2026). The agents
+weren't told about Caldec; they found it through what `caldec init` sets up.
+
+| Repo | Language | Files | Questions | Cost change, Sonnet | Cost change, Haiku |
+|---|---|---|---|---|---|
+| [twentyhq/twenty](https://github.com/twentyhq/twenty) | TypeScript | ~48,000 | 7 | **−21%** | **−23%** |
+| A Next.js + FastAPI app | Python | ~1,150 | 5 | **−33%** | **−19%** |
+| A FastAPI + React app | Python | ~130 | 5 | **−31%** | **−8%** |
+| A small Django site | Python | ~30 | 2 | **−4%** | **−14%** |
+| A Rust + SvelteKit app | Rust | ~375 | 5 | **−32%** | **−26%** |
+| Caldec itself | Rust | ~35 | 5 | **−27%** | **−27%** |
+| A small Rust TUI | Rust | ~10 | 2 | **−16%** | **−23%** |
+| **All 7 (average)** | | | 31 | **−26%** | **−21%** |
+
+Accuracy stayed the same: 100% for Sonnet with and without Caldec, 99.5% →
+99.6% for Haiku. Agents read 40–50% less tool output. Caldec's own output and
+instructions account for 14–17% of what remains, and are already counted
+in the figures above.
+
+Treat this as a promising early signal, not a guarantee. Caldec is still in
+early development and testing: these are a handful of repos and a small set of
+read-only tasks, and results vary from run to run. Your results will vary with
+your codebase, model and task.
 
 ## Requirements
 

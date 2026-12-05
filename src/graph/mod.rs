@@ -34,7 +34,7 @@ const GRAPH_FILE: &str = "index/graph";
 const HEADER: &str = "caldec-graph 1";
 /// Version of the resolver that produced the graph. When it changes, the graph
 /// is rebuilt from the stored facts (no re-parsing). Edge format: `HEADER`.
-const RESOLVER_VERSION: &str = "7";
+const RESOLVER_VERSION: &str = "8";
 const RESOLVER_VERSION_FILE: &str = "index/graph-version";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -165,13 +165,15 @@ pub fn build(project: &Project, files: &FileState) -> Result<(Vec<Edge>, Stats)>
 }
 
 /// Bring the stored graph up to date after `changes`, re-resolving only the
-/// files they can affect. Falls back to a full rebuild when there is no
+/// files they can affect. `quiet` files changed without changing their
+/// interface, so they don't affect their dependents. Falls back to a full rebuild when there is no
 /// usable previous graph, when `full` is set, or when resolver configuration
 /// (e.g. a tsconfig.json) changed.
 pub fn update(
     project: &Project,
     files: &FileState,
     changes: &[Change],
+    quiet: &HashSet<&str>,
     full: bool,
 ) -> Result<Stats> {
     let changed: HashSet<&str> = changes
@@ -182,9 +184,14 @@ pub fn update(
         })
         .collect();
     let full = full || !resolver_is_current(project)?;
-    let previous = match (full, load(project)?, deps::load(project)?) {
-        (false, Some(edges), Some(deps)) => Some((edges, deps)),
-        _ => None,
+    // A full rebuild doesn't read the previous graph (it may be in an old format).
+    let previous = if full {
+        None
+    } else {
+        match (load(project)?, deps::load(project)?) {
+            (Some(edges), Some(deps)) => Some((edges, deps)),
+            _ => None,
+        }
     };
     let config_changed = |deps: &Deps| {
         changed
@@ -198,15 +205,19 @@ pub fn update(
     let all = code_files(files);
     // Re-resolve changed files, files never resolved, and files whose
     // resolution looked at a changed path.
+    // A quiet file (modified, same interface) is re-resolved itself, but what
+    // its dependents read from it is unchanged.
+    let changed_keys: HashSet<&str> = changed
+        .iter()
+        .filter(|p| !quiet.contains(*p))
+        .map(|p| build::dep_key(p))
+        .collect();
+    let dependents = deps.dependents(&changed_keys);
     let targets: Vec<&str> = all
         .iter()
         .copied()
         .filter(|f| {
-            full || changed.contains(f)
-                || deps
-                    .files
-                    .get(*f)
-                    .is_none_or(|d| d.deps.iter().any(|dep| changed.contains(dep.as_str())))
+            full || changed.contains(f) || dependents.contains(f) || !deps.files.contains_key(*f)
         })
         .collect();
     let target_set: HashSet<&str> = targets.iter().copied().collect();
@@ -220,7 +231,9 @@ pub fn update(
     let computed = build::compute(project, files, &targets)?;
     edges.extend(computed.edges);
     edges.sort();
-    deps.files.extend(computed.files);
+    for (file, file_deps) in computed.files {
+        deps.insert(file, file_deps);
+    }
     deps.configs.extend(computed.configs);
     for w in computed.warnings {
         if !deps.warnings.contains(&w) {

@@ -7,12 +7,16 @@
 //! instruction files in [`AGENT_WRITABLE`].
 
 use anyhow::{Context, Result, bail};
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const MARKER: &str = ".caldec";
+
+/// Ignore files inside `.caldec/`, each containing `*` (see [`Project::ensure_ignored`]).
+const IGNORE_FILES: &[&str] = &[".gitignore", ".ignore"];
 
 /// The agent instruction files `caldec init` maintains, relative to the root.
 pub const AGENT_FILES: &[&str] = &["AGENTS.md", ".claude/skills/caldec/SKILL.md"];
@@ -118,6 +122,24 @@ impl Project {
         Ok(Some(display_rel(rel)))
     }
 
+    /// Make `.caldec/` invisible to git and to search tools. Without this,
+    /// an agent's `grep -r`/ripgrep search for a symbol also returns its lines
+    /// in the index files, often several times the size of the real hits.
+    /// `.gitignore` covers git and ripgrep inside a git repository; `.ignore`
+    /// covers ripgrep and fd outside one. Written only when missing, so
+    /// projects initialized before this existed get them on their next index.
+    pub fn ensure_ignored(&self) -> Result<()> {
+        for name in IGNORE_FILES {
+            if !self.exists_internal(name)? {
+                self.write_internal(
+                    name,
+                    b"# Caldec's index: not source, not for search or version control.\n*\n",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn caldec_dir(&self) -> PathBuf {
         self.root.join(MARKER)
     }
@@ -145,6 +167,15 @@ impl Project {
     }
 
     /// Read `<root>/.caldec/<rel>`. Returns `None` if it doesn't exist.
+    /// A reader for many files under `.caldec/`: see [`InternalReader`].
+    pub fn reader(&self) -> InternalReader<'_> {
+        InternalReader {
+            base: self.caldec_dir(),
+            checked: HashSet::new(),
+            _project: self,
+        }
+    }
+
     pub fn read_internal(&self, rel: &str) -> Result<Option<Vec<u8>>> {
         let path = self.resolve_internal(rel, false)?;
         read_optional(&path)
@@ -222,6 +253,18 @@ impl Project {
 /// through symlinks, so the result can't point outside `base`.
 /// With `create_dirs`, missing parent directories are created.
 fn resolve_under(base: &Path, rel: &str, create_dirs: bool, what: &str) -> Result<PathBuf> {
+    resolve_checked(base, rel, create_dirs, what, None)
+}
+
+/// [`resolve_under`], skipping directories already in `checked` (and adding
+/// the ones it checks).
+fn resolve_checked(
+    base: &Path,
+    rel: &str,
+    create_dirs: bool,
+    what: &str,
+    mut checked: Option<&mut HashSet<PathBuf>>,
+) -> Result<PathBuf> {
     let rel_path = Path::new(rel);
     let parts: Vec<_> = rel_path.components().collect();
     if parts.is_empty() || !parts.iter().all(|c| matches!(c, Component::Normal(_))) {
@@ -229,13 +272,37 @@ fn resolve_under(base: &Path, rel: &str, create_dirs: bool, what: &str) -> Resul
     }
 
     let mut dir = base.to_path_buf();
-    ensure_real_dir(&dir)?;
+    let known = |checked: &Option<&mut HashSet<PathBuf>>, dir: &Path| {
+        checked.as_ref().is_some_and(|c| c.contains(dir))
+    };
+    if !known(&checked, &dir) {
+        ensure_real_dir(&dir)?;
+        if let Some(c) = checked.as_mut() {
+            c.insert(dir.clone());
+        }
+    }
     for part in &parts[..parts.len() - 1] {
         dir.push(part);
+        if known(&checked, &dir) {
+            continue;
+        }
         match fs::symlink_metadata(&dir) {
-            Ok(_) => ensure_real_dir(&dir)?,
+            Ok(_) => {
+                ensure_real_dir(&dir)?;
+                if let Some(c) = checked.as_mut() {
+                    c.insert(dir.clone());
+                }
+            }
             Err(e) if e.kind() == ErrorKind::NotFound && create_dirs => {
-                fs::create_dir(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+                match fs::create_dir(&dir) {
+                    Ok(()) => {}
+                    // Another writer (a parser thread, or a second process)
+                    // created it in between: fine if it's a real directory.
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => ensure_real_dir(&dir)?,
+                    Err(e) => {
+                        return Err(e).context(format!("cannot create {}", dir.display()));
+                    }
+                }
             }
             Err(e) if e.kind() == ErrorKind::NotFound => break,
             Err(e) => return Err(e).context(format!("cannot inspect {}", dir.display())),
@@ -289,6 +356,31 @@ fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
         let _ = fs::remove_file(&tmp);
     }
     written
+}
+
+/// Reads files under `.caldec/` with the checks of [`Project::read_internal`],
+/// but inspects each directory once rather than once per file: a query on a
+/// large project reads tens of thousands of symbol files that share a few
+/// thousand directories, and re-checking every path component of every one of
+/// them was a third of the query's time. The file itself is still checked
+/// every time.
+pub struct InternalReader<'a> {
+    base: PathBuf,
+    checked: HashSet<PathBuf>,
+    _project: &'a Project,
+}
+
+impl InternalReader<'_> {
+    pub fn read(&mut self, rel: &str) -> Result<Option<Vec<u8>>> {
+        let path = resolve_checked(
+            &self.base,
+            rel,
+            false,
+            "internal path",
+            Some(&mut self.checked),
+        )?;
+        read_optional(&path)
+    }
 }
 
 fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {

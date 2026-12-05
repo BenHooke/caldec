@@ -2,7 +2,7 @@
 //! depended on so later runs can re-resolve only what a change affects.
 
 use super::{Confidence, Edge, EdgeKind, symbol_id};
-use crate::lang::{Call, ImportResolver, Parsed, ProjectFiles, Resolved, adapter_for};
+use crate::lang::{Call, ImportResolver, Kind, Parsed, ProjectFiles, Resolved, adapter_for};
 use crate::project::Project;
 use crate::state::FileState;
 use crate::symbols;
@@ -155,6 +155,14 @@ impl ProjectFiles for TrackedFiles<'_> {
         fs::read_to_string(full).ok()
     }
 
+    fn is_dir(&self, dir: &str) -> bool {
+        let prefix = format!("{dir}/");
+        self.files
+            .range(prefix.clone()..)
+            .next()
+            .is_some_and(|(p, _)| p.starts_with(&prefix))
+    }
+
     fn named(&self, file_name: &str) -> Vec<String> {
         self.files
             .keys()
@@ -213,8 +221,19 @@ impl<'a> Builder<'a> {
 
     fn file(&mut self, path: &str, parsed: &Parsed) {
         let mut bindings: HashMap<&str, Binding> = HashMap::new();
+        // Modules whose every name is in scope (`use a::*`).
+        let mut globs: Vec<String> = Vec::new();
 
-        for imp in &parsed.imports {
+        for (i, imp) in parsed.imports.iter().enumerate() {
+            // Re-exporting names it also imports (Python's `__init__.py`)
+            // adds nothing to this file's bindings or edges.
+            if imp.reexport
+                && parsed.imports[..i]
+                    .iter()
+                    .any(|o| !o.reexport && o.source == imp.source && o.names == imp.names)
+            {
+                continue;
+            }
             let names: Vec<String> = imp.names.iter().map(|n| n.imported.clone()).collect();
             let target = match self.resolve(path, &imp.source) {
                 Resolved::File(t) => t,
@@ -227,27 +246,49 @@ impl<'a> Builder<'a> {
                     continue;
                 }
             };
-            self.add_import(path, target.clone(), names);
+            // Names that turn out to be modules (`use crate::graph::build`)
+            // are imports of that module's file, not of `target`.
+            let mut kept = Vec::new();
             for n in &imp.names {
                 if n.imported == "*" {
-                    if !imp.reexport {
+                    kept.push(n.imported.clone());
+                    if imp.reexport {
+                    } else if n.local == "*" {
+                        globs.push(target.clone());
+                    } else {
                         bindings.insert(&n.local, Binding::Namespace(target.clone()));
                     }
                     continue;
                 }
                 if let Some((file, sym)) = self.resolve_export(&target, &n.imported, 0) {
+                    kept.push(n.imported.clone());
                     self.refs
                         .entry((path.to_string(), symbol_id(&file, &sym)))
                         .or_insert(imp.line);
                     if !imp.reexport {
                         bindings.insert(&n.local, Binding::Symbol(file, sym));
                     }
+                    continue;
                 }
+                let mut segs: Vec<&str> = imp.source.split("::").collect();
+                segs.push(&n.imported);
+                match self.module(path, &segs) {
+                    Some(module) => {
+                        self.add_import(path, module.clone(), Vec::new());
+                        if !imp.reexport {
+                            bindings.insert(&n.local, Binding::Namespace(module));
+                        }
+                    }
+                    None => kept.push(n.imported.clone()),
+                }
+            }
+            if !kept.is_empty() || names.is_empty() {
+                self.add_import(path, target, kept);
             }
         }
 
         for call in &parsed.calls {
-            if let Some((file, sym)) = self.resolve_call(path, parsed, call, &bindings) {
+            if let Some((file, sym)) = self.resolve_call(path, parsed, call, &bindings, &globs) {
                 let from = call
                     .caller
                     .as_ref()
@@ -262,6 +303,9 @@ impl<'a> Builder<'a> {
     }
 
     fn add_import(&mut self, from: &str, to: String, names: Vec<String>) {
+        if to == from {
+            return; // `use Kind::*` for an enum of this file
+        }
         let entry = self.imports.entry((from.to_string(), to)).or_default();
         for n in names {
             if !entry.contains(&n) {
@@ -274,6 +318,13 @@ impl<'a> Builder<'a> {
         adapter_for(from)
             .and_then(|a| self.resolvers.get(a.name()))
             .map_or(Resolved::Unresolved, |r| r.resolve(from, specifier))
+    }
+
+    /// The file of the module at `path`, for languages with module paths.
+    fn module(&self, from: &str, path: &[&str]) -> Option<String> {
+        adapter_for(from)
+            .and_then(|a| self.resolvers.get(a.name()))
+            .and_then(|r| r.module(from, path))
     }
 
     /// The symbol `name` exported by `file`, following local export aliases,
@@ -344,8 +395,10 @@ impl<'a> Builder<'a> {
         parsed: &Parsed,
         call: &Call,
         bindings: &HashMap<&str, Binding>,
+        globs: &[String],
     ) -> Option<(String, String)> {
-        // A name visible at module level: an imported binding or a local top-level symbol.
+        // A name visible at module level: an imported binding, a local
+        // top-level symbol, or a name from a glob import.
         let named = |name: &str| -> Option<(String, String)> {
             match bindings.get(name) {
                 Some(Binding::Symbol(f, s)) => Some((f.clone(), s.clone())),
@@ -354,14 +407,26 @@ impl<'a> Builder<'a> {
                     .symbols
                     .iter()
                     .any(|s| s.name == name)
-                    .then(|| (path.to_string(), name.to_string())),
+                    .then(|| (path.to_string(), name.to_string()))
+                    .or_else(|| globs.iter().find_map(|g| self.resolve_export(g, name, 0))),
             }
         };
 
         let expr = call.callee.strip_prefix("new ").unwrap_or(&call.callee);
+        if expr.contains("::") {
+            return self.resolve_path_call(path, expr, bindings, &named);
+        }
         let parts: Vec<&str> = expr.split('.').collect();
         match parts[..] {
-            [name] => named(name),
+            [name] => named(name).or_else(|| {
+                // Inside a namespace (`tests.check` calling `helper()`), its own items.
+                let (container, _) = call.caller.as_deref()?.rsplit_once('.')?;
+                let target = format!("{container}.{name}");
+                let is_ns = |n: &str, k| parsed.symbols.iter().any(|s| s.name == n && s.kind == k);
+                (is_ns(container, Kind::Namespace)
+                    && parsed.symbols.iter().any(|s| s.name == target))
+                .then(|| (path.to_string(), target))
+            }),
             ["this", member] => {
                 // Same class as the caller (or a base class): `C.method`
                 // calling `this.other()`.
@@ -386,6 +451,70 @@ impl<'a> Builder<'a> {
             }
             _ => None,
         }
+    }
+
+    /// A `::` path call: `Type::new`, `module::f`, `crate::a::b::f`,
+    /// `a::Type::method`. Tries the first segment as a name in scope, then
+    /// the longest module prefix whose remainder is an item (and member).
+    fn resolve_path_call(
+        &self,
+        path: &str,
+        expr: &str,
+        bindings: &HashMap<&str, Binding>,
+        named: &dyn Fn(&str) -> Option<(String, String)>,
+    ) -> Option<(String, String)> {
+        let segs: Vec<&str> = expr.split("::").collect();
+        let in_module = |file: &str, rest: &[&str]| match rest {
+            [item] => self.resolve_export(file, item, 0),
+            [ty, member] => self
+                .resolve_export(file, ty, 0)
+                .and_then(|(f, t)| self.find_member(&f, &t, member, 0)),
+            _ => None,
+        };
+        // `Type.field::method`: through the field's declared type, which is
+        // resolved in the scope of the file defining `Type`.
+        if let [base, member] = segs[..]
+            && let Some((ty, field)) = base.split_once('.')
+        {
+            let (file, ty) = named(ty)?;
+            let parsed = self.facts(&file)?;
+            let field_member = format!("{ty}.{field}");
+            let field_ty = parsed
+                .member_types
+                .iter()
+                .find(|m| m.member == field_member)?;
+            let (tfile, tsym) = self.resolve_local(&file, &field_ty.type_name, 0)?;
+            return self.find_member(&tfile, &tsym, member, 0);
+        }
+        if let [base, member] = segs[..] {
+            let hit = match bindings.get(base) {
+                Some(Binding::Namespace(file)) => in_module(file, &[member]),
+                _ => named(base).and_then(|(file, ty)| self.find_member(&file, &ty, member, 0)),
+            };
+            if hit.is_some() {
+                return hit;
+            }
+        }
+        for k in (1..segs.len()).rev() {
+            let rest = &segs[k..];
+            if rest.len() > 2 {
+                break;
+            }
+            let module = match bindings.get(segs[0]) {
+                Some(Binding::Namespace(file)) if k == 1 => Some(file.clone()),
+                // `db::chats::f` with `db` a module in scope: its submodules.
+                Some(Binding::Namespace(file)) => {
+                    let mut sub = vec!["self"];
+                    sub.extend(&segs[1..k]);
+                    self.module(file, &sub)
+                }
+                _ => self.module(path, &segs[..k]),
+            };
+            if let Some(hit) = module.and_then(|file| in_module(&file, rest)) {
+                return Some(hit);
+            }
+        }
+        None
     }
 
     /// `class.member` defined in `file`, or inherited: the class's `extends`
@@ -450,7 +579,8 @@ impl<'a> Builder<'a> {
 }
 
 /// The class a class signature extends: `Base` in
-/// `@Dec() class Foo<T extends X> extends Base<A, B> implements I`.
+/// `@Dec() class Foo<T extends X> extends Base<A, B> implements I`, or the
+/// first base in Python's `class Foo(Base, metaclass=M)`.
 /// Generic parameters (which may use `extends` too) are skipped. `None` for a
 /// non-class or a class without a simple named base (`extends mixin(A)`).
 pub fn base_class(sig: &str) -> Option<&str> {
@@ -459,6 +589,14 @@ pub fn base_class(sig: &str) -> Option<&str> {
         .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
         .unwrap_or(after_class.len());
     let mut rest = after_class[name_end..].trim_start();
+    if let Some(args) = rest.strip_prefix('(') {
+        let args = args.trim_start();
+        let end = args
+            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .unwrap_or(args.len());
+        let next = args[end..].trim_start().chars().next();
+        return (end > 0 && matches!(next, Some(',') | Some(')'))).then_some(&args[..end]);
+    }
     if rest.starts_with('<') {
         let mut depth = 0usize;
         let close = rest.char_indices().find_map(|(i, c)| {

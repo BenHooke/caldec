@@ -175,6 +175,7 @@ dirs (code files):
  app/ 520 (api/ 273, services/ 192, profile/ 18, fibb/ 6, fireworks/ 5, journeyscore/ 4, sidekix/ 3, about-us/ 1 +15 more)
  components/ 85 (ui/ 60, landing/ 9, sql-editor/ 7, journeyscore/ 2, marketing/ 2, json/ 1, legal/ 1, sidekix/ 1)
  lib/ 22 (hooks/ 3, credits/ 2, agentic-slides/ 1, server/ 1, utils/ 1, validations/ 1)
+other dirs (files, not indexed): public/ 48 (.svg 30, .png 12, .ico 2), docs/ 6 (.md 6)
 most used (←N: used in N other files):
  lib/auth-middleware.ts#authenticateRequest ←257
  lib/backend-services.ts#callBackendService ←175
@@ -184,7 +185,9 @@ next: caldec query <dir>/ | <file> | <symbol>
 ```
 
 Top-level directories with their subdirectories inline (largest first, 8
-shown); the 10 most-used symbols; the 10 most-imported packages.
+shown); top-level directories with no indexed code, with file counts and
+their top 3 extensions (another language, assets, docs; dot-directories
+skipped); the 10 most-used symbols; the 10 most-imported packages.
 
 **Directory** (`caldec query lib/`)
 
@@ -232,7 +235,7 @@ module code → helper
 src/models/user.ts#UserRepo.find :3
 find(id: string): User
 callers (1): Svc.run:13
-calls (1): UserRepo.load
+calls (1): UserRepo.load:3
 ```
 
 | Line | Meaning |
@@ -240,7 +243,7 @@ calls (1): UserRepo.load
 | `<id> :<lines>` | full id and location |
 | signature | with `export ` if exported; a class or interface also lists its members |
 | `callers (N[ in M files]):` | each as `caller:line` (same-file callers by bare name) |
-| `calls (N):` | what it calls |
+| `calls (N):` | what it calls, each as `callee:line` (line of the first call), in source order |
 | `imported by (N):` | files that import it (when nothing calls it, e.g. a type) |
 | `imported, not called, by (N):` | files that import it but don't call it |
 | `no known users ...` | nothing references or calls it |
@@ -360,7 +363,7 @@ Any number of `warning:` lines may come first.
     ├── version                # symbol index format version
     ├── graph                  # resolved edges between files and symbols
     ├── deps                   # what each file's resolution depended on
-    ├── graph-version          # resolver version that built graph + deps
+    ├── graph-version          # resolver version (`RESOLVER_VERSION`, now 7) that built graph + deps
     └── files/
         └── <path>.sym         # one per parsed source file, mirroring the tree
 ```
@@ -578,6 +581,11 @@ The symbol index format version, with no trailing newline:
 | `2` | Destructured names extracted; method spans include decorators |
 | `3` | `.sym` format 2: imports, calls, default export |
 | `4` | `.sym` format 3: `exp`, `mtype`; parameter properties as fields; JSX calls; `import = require` |
+| `5` | Rust files extracted |
+| `6` | Rust: typed locals (parameters, `let`, `Wrapper(x): Wrapper<T>`) turn `x.m()` into `Type::m` calls |
+| `7` | Rust: `x.field.m(` inside macro arguments |
+| `8` | Python files extracted |
+| `9` | Python: imports inside functions |
 
 If it is missing or doesn't match `INDEX_VERSION` in `src/symbols.rs`, the
 next `caldec index` re-parses every file. Bump it whenever the `.sym` format
@@ -643,6 +651,41 @@ A file's own symbols are not edges here. They are the symbol records in its
 
   Only tracked files can match or be read (including tsconfig files), so
   resolution never leaves the project or enters a nested project.
+- Imports (Rust), from the file layout (`mod` declarations aren't read, and
+  `#[path]` isn't followed):
+  1. Crate roots: `src/lib.rs`, `src/main.rs` (other `src/` files belong to
+     `lib.rs` if there is one), `src/bin/*`, and the files in `tests/`,
+     `examples/`, `benches/`, under the nearest directory with a
+     `Cargo.toml`. A root's child modules live in its directory; another
+     file's live in `<dir>/<stem>/`, `mod.rs`'s in its own directory.
+  2. `crate::`, `self::`, `super::` (inside inline modules, `super` stays in
+     the file), then each segment that names a child module (`x.rs` or
+     `x/mod.rs`). A bare first segment is a child module, else another crate
+     in the project by library name (`[lib] name`, else `[package] name`
+     with `-` → `_`), else an external package (`pkg:serde`). A capitalized
+     unknown first segment is an item of this file (`use Kind::*`).
+  3. Up to two capitalized segments may follow the last module
+     (`crate::lang::Kind`): they resolve to that module's file.
+  4. `use a::b` where `b` is a module binds it like a namespace import;
+     `use a::*` makes every name of `a` callable; `mod x;` is an import of
+     `x`'s file with no names. A change to any `Cargo.toml` rebuilds the graph.
+- Imports (Python), from the file layout. Sources are written in `::` form
+  (`from ..a.b import c` → `..::a::b`, `import a.b` → `a::b`):
+  1. A module `a.b` is `a/b.py` (or `.pyi`) or the package
+     `a/b/__init__.py`; a directory of tracked files without `__init__.py` is
+     a namespace package.
+  2. Relative imports start from the importing file's directory (`.`) and
+     climb one directory per extra dot.
+  3. Absolute imports are looked up under each enclosing directory that
+     isn't itself a package (where a script or the top-level package lives),
+     nearest first, and its `src/`: a file in `backend/app/api/` importing
+     `app.models` finds `backend/app/models.py`. Anything not found is an
+     external package (`pkg:fastapi`).
+  4. `from pkg import name` tries `name` as an item of the package, then as
+     a submodule (`pkg/name.py`), which binds it like a namespace import;
+     `from x import *` makes every name of `x` callable. An `__init__.py`
+     re-exports what it imports, and so does any module for the names in
+     its `__all__`.
 - Refs: an exported symbol of the target file; then local export aliases
   (`export { a as b }`); a name the target imported and exports again; the
   default export via `dflt` (which may itself be an import); then re-exports
@@ -651,7 +694,24 @@ A file's own symbols are not edges here. They are the symbol records in its
   import or `import ns = require()`), `Class.m()` (static, local or imported
   class), `this.m()` (same class as the caller), `this.field.m()` (through the
   field's `mtype`, to a class or interface member), `new Class()`.
-  Not yet: methods on locals or parameters, inherited members.
+  TypeScript and Python: inherited members through `extends` / the first
+  base class. Rust: `::` paths
+  (`Type::new()`, `module::f()`, `crate::a::b::f()`, `a::Type::m()`), `Self`
+  as the enclosing `impl`/trait type, struct literals (`Edge { .. }`) as
+  calls to the struct, calls inside macro arguments (`assert_eq!(f(x), ..)`),
+  and `x.m()` on a typed local (parameter, `let x: T`, `let x = T::new(..)?`,
+  `State(x): State<T>`), also `x.field.m()` through the field's type.
+  Not yet: methods on other locals (`for` loop variables, closure
+  arguments, results of arbitrary calls), trait methods through generics.
+  Python: calls through an imported name as `::` paths (`util.go()`,
+  `pkg.mod.f()`, `mod.Class.m()`), `self.m()`/`cls.m()`, `self.attr.m()`
+  (through a class annotation or what `__init__` assigns: a typed parameter
+  or `Class(...)`), `super().m()` on the first base, decorators
+  (`@login_required`) as calls, and `x.m()` on a typed local: a parameter
+  annotation (`Optional[T]`, `T | None`, `Annotated[T, ...]` unwrapped),
+  `x = T(...)`, a class factory `x = T.get_instance()`, or a typed module
+  global; also `T().m()`. Missed: untyped parameters, values from other
+  calls, and handler references passed without being called.
 
 **Ordering and uniqueness**: one edge per (kind, from, to); sorted by kind
 (`import`, `ref`, `call`), then from, then to.
@@ -730,7 +790,7 @@ Both are tracked like any other project file.
 | `caldec-sym 3` | header of every `.sym` file | any `.sym` record format changes |
 | `caldec-graph 1` | header of `.caldec/index/graph` | the edge line format changes |
 | `caldec-deps 1` | header of `.caldec/index/deps` | the deps record format changes |
-| `INDEX_VERSION` (`4`) | `.caldec/index/version` | the `.sym` format **or** extraction rules change (forces a full re-parse) |
+| `INDEX_VERSION` (`9`) | `.caldec/index/version` | the `.sym` format **or** extraction rules change (forces a full re-parse) |
 | `version=1` | `.caldec/config` | the config format changes |
 
 ---

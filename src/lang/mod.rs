@@ -8,6 +8,8 @@ use anyhow::Result;
 use std::path::Path;
 use tree_sitter::Node;
 
+pub mod python;
+pub mod rust;
 pub mod typescript;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +104,9 @@ pub struct Call {
     pub caller: Option<String>,
     /// Callee as a dotted path: `foo`, `ns.foo`, `this.m`, `this.a.b`,
     /// prefixed with `new ` for constructor calls. At most three parts.
+    /// Languages with module paths may instead give a `::` path of any
+    /// length (`Type::new`, `crate::a::f`), resolved through
+    /// [`ImportResolver::module`].
     pub callee: String,
 }
 
@@ -159,6 +164,11 @@ pub trait ProjectFiles {
     fn named(&self, _file_name: &str) -> Vec<String> {
         Vec::new()
     }
+    /// True if some tracked file lives under `dir` (Python's namespace
+    /// packages are directories without an `__init__.py`).
+    fn is_dir(&self, _dir: &str) -> bool {
+        false
+    }
 }
 
 /// Resolves import specifiers for one language during one graph build.
@@ -169,6 +179,11 @@ pub trait ImportResolver {
     /// Problems found along the way (e.g. an unreadable config file).
     fn warnings(&self) -> Vec<String> {
         Vec::new()
+    }
+    /// The file of the module at `path` (every segment a module), as seen
+    /// from `from`, for languages with module paths (Rust's `crate::a::b`).
+    fn module(&self, _from: &str, _path: &[&str]) -> Option<String> {
+        None
     }
 }
 
@@ -185,9 +200,15 @@ pub trait Adapter {
     }
     /// A resolver for this language over `files`. Create one per graph build.
     fn resolver<'a>(&self, files: &'a dyn ProjectFiles) -> Box<dyn ImportResolver + 'a>;
+    /// Shown before exported symbols in views, when the signature doesn't
+    /// already say it (TypeScript signatures leave out `export`).
+    fn export_keyword(&self) -> &'static str {
+        "export "
+    }
 }
 
-static ADAPTERS: &[&(dyn Adapter + Sync)] = &[&typescript::TypeScript];
+static ADAPTERS: &[&(dyn Adapter + Sync)] =
+    &[&typescript::TypeScript, &rust::Rust, &python::Python];
 
 /// The adapter for `path`, if any language handles it.
 pub fn adapter_for(path: &str) -> Option<&'static dyn Adapter> {

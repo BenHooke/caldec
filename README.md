@@ -1,21 +1,26 @@
 # Caldec
 
 A token-efficient context compiler for coding agents. Caldec indexes a
-project's TypeScript code (symbols, imports, calls) so an agent can ask "where
-is X, who calls it, what does this file contain?" and get exact line ranges
-back in a fraction of the tokens that grepping and reading files would take.
+codebase's structure (symbols, imports, calls) so an agent can ask "where is
+X, who calls it, what does this file contain?" and get exact line ranges back
+in a fraction of the tokens that grepping and reading files would take.
+
+**Languages:** TypeScript, Rust and Python today, with more to come.
 
 **Early benchmark.** On [twentyhq/twenty](https://github.com/twentyhq/twenty)
-(~42k TypeScript files), fresh Claude Code agents answered 7 code-exploration
-questions with and without Caldec, 5 runs each. With Caldec, Claude Sonnet
-used **42% less spend, 67% fewer tool calls**, with the same accuracy (100%);
-Claude Haiku saved a more modest 10%. Treat this as a promising early signal,
-not a guarantee: it's one repo, a small set of read-only tasks, and results
-vary from run to run. Your mileage will vary with your codebase, model and
-task.
+(a large TypeScript monorepo, ~42k files), fresh Claude Code agents
+answered 7 code-exploration questions with and without Caldec, 5 runs each.
+With Caldec, Claude Sonnet used **42% less spend, 67% fewer tool calls**, with
+the same accuracy (100%); Claude Haiku saved a more modest 10%. On three
+smaller Rust repos (12 questions), Sonnet used 35% less and Haiku 22% less,
+and on three Python repos (12 questions) 29% and 16% less, with accuracy
+about the same throughout. Treat this as a promising early signal, not a
+guarantee: it's a handful of repos, a small set of read-only tasks, and
+results vary from run to run. Your mileage will vary with your
+codebase, model and task.
 
 > **Status: early development.**
-> - **TypeScript only** (`.ts`, `.tsx`, `.mts`, `.cts`). Other files are tracked but not indexed.
+> - **Supported languages:** TypeScript (`.ts`, `.tsx`, `.mts`, `.cts`), Rust (`.rs`) and Python (`.py`, `.pyi`). Files in other languages are tracked but not yet indexed.
 > - **Read-only** toward your code. It writes only its own `.caldec/` folder and,
 >   on `caldec init`, an `AGENTS.md` section and `.claude/skills/caldec/SKILL.md`
 >   (skip those with `--no-agent-files`).
@@ -49,16 +54,16 @@ If yours can't find `caldec`, symlink the binary onto your `PATH` instead:
 
 ## Try it
 
-From the root of any TypeScript project:
+From the root of a project in a supported language:
 
 ```sh
 caldec init                 # creates .caldec/ and the agent instructions
 caldec index                # first run parses everything; later runs are incremental
 caldec query                # overview: directories, most-used symbols, packages
 caldec query src/           # a directory
-caldec query src/app.ts     # a file: symbols with line ranges, imports, users
-caldec query UserService    # a symbol: definition, callers, callees
-caldec query createOne      # no exact match: searches names containing it
+caldec query src/main.rs    # a file: symbols with line ranges, imports, users
+caldec query Parser         # a symbol: definition, callers, callees
+caldec query parse          # no exact match: searches names containing it
 caldec status               # files changed since the last index
 ```
 

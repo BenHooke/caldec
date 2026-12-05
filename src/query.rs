@@ -222,11 +222,65 @@ pub fn overview(ix: &Index) -> String {
         };
         let _ = writeln!(out, " {dir}/ {n}{inner}");
     }
+    // Top-level directories without indexed code (another language, assets,
+    // docs): easy to overlook when the overview only lists code.
+    let mut other: BTreeMap<&str, BTreeMap<String, usize>> = BTreeMap::new();
+    for path in ix.files.keys() {
+        let Some((dir, rest)) = path.split_once('/') else {
+            continue;
+        };
+        if top.contains_key(dir) || dir.starts_with('.') {
+            continue;
+        }
+        let name = rest.rsplit('/').next().unwrap_or(rest);
+        let ext = name
+            .rsplit_once('.')
+            .filter(|(stem, _)| !stem.is_empty())
+            .map_or_else(|| "(none)".to_string(), |(_, e)| format!(".{e}"));
+        *other.entry(dir).or_default().entry(ext).or_default() += 1;
+    }
+    if !other.is_empty() {
+        type Counts = Vec<(usize, String)>;
+        let mut dirs: Vec<(usize, &str, Counts)> = other
+            .into_iter()
+            .map(|(d, exts)| {
+                let n = exts.values().sum();
+                let mut exts: Vec<(usize, String)> =
+                    exts.into_iter().map(|(e, c)| (c, e)).collect();
+                exts.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+                (n, d, exts)
+            })
+            .collect();
+        dirs.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
+        let shown: Vec<String> = dirs
+            .iter()
+            .take(NAMES_MAX)
+            .map(|(n, d, exts)| {
+                let kinds: Vec<String> = exts
+                    .iter()
+                    .take(3)
+                    .map(|(c, e)| format!("{e} {c}"))
+                    .collect();
+                format!("{d}/ {n} ({})", kinds.join(", "))
+            })
+            .collect();
+        let _ = writeln!(
+            out,
+            "other dirs (files, not indexed): {}{}",
+            shown.join(", "),
+            more(dirs.len(), NAMES_MAX)
+        );
+    }
 
     let mut usage: Vec<(usize, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for (path, parsed) in &ix.facts {
         for s in &parsed.symbols {
             let id = graph::symbol_id(path, &s.name);
+            // A field and a method can share a name (`root` and `root()`).
+            if !seen.insert(id.clone()) {
+                continue;
+            }
             let n = ix.used_in(&id, path).len();
             if n > 0 {
                 usage.push((n, id));
@@ -408,7 +462,7 @@ pub fn file(project: &Project, ix: &Index, path: &str, opts: Opts) -> Result<Str
             _ => 0,
         };
         let id = graph::symbol_id(path, &s.name);
-        out.push_str(&symbol_line(s, depth, ix.used_in(&id, path).len()));
+        out.push_str(&symbol_line(s, path, depth, ix.used_in(&id, path).len()));
         let calls = callees(ix, &id, path);
         if !calls.is_empty() {
             let _ = writeln!(out, "{} → {}", " ".repeat(depth + 1), capped(&calls));
@@ -482,6 +536,22 @@ fn callees(ix: &Index, node: &str, file: &str) -> Vec<String> {
     local
 }
 
+/// What `node` calls, each with the line of its first call, in source
+/// order: `Project.discover:137, src/index.rs#run:140`. A symbol view
+/// shows these so a flow can be followed step by step.
+fn callees_in_order(ix: &Index, node: &str, file: &str) -> Vec<String> {
+    let mut calls: Vec<(usize, String)> = ix
+        .edges_from(node)
+        .filter(|e| e.kind == EdgeKind::Call)
+        .map(|e| {
+            let line = e.detail.parse().unwrap_or(0);
+            (line, format!("{}:{line}", ix.label(&e.to, file)))
+        })
+        .collect();
+    calls.sort();
+    calls.into_iter().map(|(_, c)| c).collect()
+}
+
 /// A field declared by a constructor parameter (`constructor(private svc: Svc)`)
 /// is already visible in the constructor's signature, so views skip it.
 fn shown_elsewhere(parsed: &Parsed, s: &Symbol) -> bool {
@@ -492,13 +562,22 @@ fn shown_elsewhere(parsed: &Parsed, s: &Symbol) -> bool {
             .any(|o| o.kind == Kind::Method && o.bytes.0 <= s.bytes.0 && s.bytes.1 <= o.bytes.1)
 }
 
-fn symbol_line(s: &Symbol, depth: usize, used_in: usize) -> String {
+/// `export ` for a TypeScript export; nothing where the signature already
+/// carries visibility (Rust's `pub`).
+fn export_word(s: &Symbol, file: &str) -> &'static str {
+    if !s.exported {
+        return "";
+    }
+    adapter_for(file).map_or("export ", |a| a.export_keyword())
+}
+
+fn symbol_line(s: &Symbol, file: &str, depth: usize, used_in: usize) -> String {
     let lines = if s.lines.0 == s.lines.1 {
         s.lines.0.to_string()
     } else {
         format!("{}-{}", s.lines.0, s.lines.1)
     };
-    let export = if s.exported { "export " } else { "" };
+    let export = export_word(s, file);
     let used = if used_in > 0 {
         format!(" ←{used_in}")
     } else {
@@ -713,7 +792,7 @@ fn symbol_detail(ix: &Index, file: &str, s: &Symbol, opts: Opts) -> String {
         format!("{}-{}", s.lines.0, s.lines.1)
     };
     let _ = writeln!(out, "{id} :{lines}");
-    let export = if s.exported { "export " } else { "" };
+    let export = export_word(s, file);
     let _ = writeln!(out, "{export}{}", tidy(&s.signature));
 
     // Members of a class or interface.
@@ -725,7 +804,7 @@ fn symbol_detail(ix: &Index, file: &str, s: &Symbol, opts: Opts) -> String {
         .filter(|m| m.name.starts_with(&member_prefix) && !shown_elsewhere(parsed, m))
     {
         let mid = graph::symbol_id(file, &m.name);
-        out.push_str(&symbol_line(m, 1, ix.used_in(&mid, file).len()));
+        out.push_str(&symbol_line(m, file, 1, ix.used_in(&mid, file).len()));
     }
 
     let callers: Vec<(&str, String)> = ix
@@ -763,7 +842,7 @@ fn symbol_detail(ix: &Index, file: &str, s: &Symbol, opts: Opts) -> String {
         let list = files_list(&imported_by, |f| f, |f| f.to_string(), opts);
         let _ = writeln!(out, "{label} ({}):{list}", imported_by.len());
     }
-    let calls = callees(ix, &id, file);
+    let calls = callees_in_order(ix, &id, file);
     if !calls.is_empty() {
         let _ = writeln!(out, "calls ({}): {}", calls.len(), capped(&calls));
     }

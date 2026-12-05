@@ -136,7 +136,7 @@ fn symbol_detail() {
         "src/models/user.ts#UserRepo.find :3
 find(id: string): User
 callers (1): Svc.run:13
-calls (1): UserRepo.load
+calls (1): UserRepo.load:3
 "
     );
     assert_eq!(

@@ -1,9 +1,9 @@
 ## Caldec: use it first
 
-This project has a Caldec index of its TypeScript code. **For questions about
-code structure (where something is defined, how it works, what calls what,
-what a change affects), your first step is `caldec query`, not Grep, Glob, or
-reading files.** It returns the structure, with exact line ranges, in a
+This project has a Caldec index of its TypeScript, Rust and Python code. **For
+questions about code structure (where something is defined, how it works, what
+calls what, what a change affects), your first step is `caldec query`, not
+Grep, Glob, or reading files.** It returns the structure, with exact line ranges, in a
 fraction of the tokens. It's read-only as far as your project goes (it only
 updates its own cache in `.caldec/`), so it's fine to use in read-only tasks.
 
@@ -18,9 +18,10 @@ caldec query <Name>             # definition, callers, callees
 - To trace a flow, query the entry symbol and follow its `calls` and `callers`.
 - Then read only the line ranges it gives you.
 - Caldec indexes declarations, not text. Go straight to Grep for config
-  values, env vars, string literals, comments, docs, and non-TypeScript files.
-  Also grep for a symbol's name before changing its signature, because calls
-  are matched by name and inherited or dynamic calls can be missed.
+  values, env vars, string literals, comments, docs, and files in other
+  languages. Also grep for a symbol's name before changing its signature,
+  because calls are matched by name and inherited or dynamic calls can be
+  missed.
 - If you answer without Caldec, add one line to your answer saying why:
   `caldec: skipped (<reason>)`.
 - Notation: `12-30` lines, `→` calls, `←N` used in N files. A bare `Name` is

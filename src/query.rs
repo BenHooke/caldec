@@ -38,6 +38,9 @@ const GROUPS_MAX: usize = 8;
 pub struct Opts {
     /// Show every entry of long lists instead of a per-directory summary.
     pub all: bool,
+    /// For a symbol: the edit map (every definition, import and call line,
+    /// with its text) instead of the summary.
+    pub sites: bool,
 }
 /// Entries in the overview's "most used" and "packages" lists.
 const TOP_MAX: usize = 10;
@@ -581,6 +584,8 @@ pub fn file(project: &Project, ix: &Index, path: &str, opts: Opts) -> Result<Str
         );
     }
 
+    out.push_str(&repeated_calls(ix, path, parsed));
+
     let containers: BTreeSet<&str> = parsed.symbols.iter().map(|s| s.name.as_str()).collect();
     for s in parsed
         .symbols
@@ -674,6 +679,44 @@ fn callees(ix: &Index, node: &str, file: &str) -> Vec<String> {
 /// ancestry go to the receiver's version: `this.run()` in a base class runs
 /// the subclass's `run`. Without one, a call to a method that subclasses
 /// override says how many do.
+/// Callees called on this many lines of one file are named in its view.
+const REPEATED_CALLS_MIN: usize = 5;
+/// At most this many are named (most called first).
+const REPEATED_CALLS_SHOWN: usize = 3;
+
+/// `repeated calls: log_event ×10, ...`: symbols this file calls on many
+/// lines. Changing how they're called means editing every one of those
+/// lines, and `--sites` lists them with their text, so the view says so.
+fn repeated_calls(ix: &Index, path: &str, parsed: &crate::lang::Parsed) -> String {
+    let ids = std::iter::once(path.to_string())
+        .chain(parsed.symbols.iter().map(|s| graph::symbol_id(path, &s.name)));
+    let mut lines: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
+    for id in ids {
+        for e in ix.edges_from(&id).filter(|e| e.kind == EdgeKind::Call) {
+            let set = lines.entry(e.to.as_str()).or_default();
+            set.extend(e.detail.split(',').filter_map(|l| l.parse::<usize>().ok()));
+        }
+    }
+    let mut many: Vec<(usize, &str)> = lines
+        .into_iter()
+        .filter(|(_, l)| l.len() >= REPEATED_CALLS_MIN)
+        .map(|(to, l)| (l.len(), to))
+        .collect();
+    if many.is_empty() {
+        return String::new();
+    }
+    many.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
+    let list: Vec<String> = many
+        .iter()
+        .take(REPEATED_CALLS_SHOWN)
+        .map(|(n, to)| format!("{} ×{n}", ix.label(to, path)))
+        .collect();
+    format!(
+        "repeated calls: {} (`caldec query --sites <name>` lists each line with its text)\n",
+        list.join(", ")
+    )
+}
+
 fn callees_in_order(
     ix: &Index,
     node: &str,
@@ -685,7 +728,7 @@ fn callees_in_order(
         .edges_from(node)
         .filter(|e| e.kind == EdgeKind::Call)
         .map(|e| {
-            let line = e.detail.parse().unwrap_or(0);
+            let line = first_line(&e.detail).parse().unwrap_or(0);
             let dispatched = receiver.and_then(|(rf, rc)| {
                 let (f, name) = e.to.split_once('#')?;
                 let (class, member) = name.split_once('.')?;
@@ -841,7 +884,7 @@ pub fn symbol(project: &Project, ix: &Index, query: &str, opts: Opts) -> Result<
     let matches = find_symbols(ix, query);
     match matches[..] {
         [] => {
-            if let Some(out) = inherited(ix, query, opts) {
+            if let Some(out) = inherited(project, ix, query, opts) {
                 return Ok(out);
             }
             match by_path_suffix(project, ix, query, opts)? {
@@ -849,7 +892,7 @@ pub fn symbol(project: &Project, ix: &Index, query: &str, opts: Opts) -> Result<
                 None => search_symbols(ix, query, opts),
             }
         }
-        [(file, s)] => Ok(symbol_detail(ix, file, s, opts, None)),
+        [(file, s)] => Ok(symbol_detail(project, ix, file, s, opts, None)),
         _ => {
             let mut out = format!(
                 "{} symbols match {query:?} (most used first):\n",
@@ -886,7 +929,7 @@ fn used_suffix(used: usize) -> String {
 
 /// `Class.member` where `member` comes from a base class: the base's
 /// definition, with `this.` calls resolved for `Class` (its overrides).
-fn inherited(ix: &Index, query: &str, opts: Opts) -> Option<String> {
+fn inherited(project: &Project, ix: &Index, query: &str, opts: Opts) -> Option<String> {
     let (scope, name) = match query.rsplit_once('#') {
         Some((f, n)) => (Some(f), n),
         None => (None, query),
@@ -906,7 +949,7 @@ fn inherited(ix: &Index, query: &str, opts: Opts) -> Option<String> {
     let (def_file, def) = ix.member_of(file, class, member)?;
     let mut out = format!("{name} is inherited; calls below are resolved for {class}:\n");
     let receiver = (file, class);
-    out.push_str(&symbol_detail(ix, def_file, def, opts, Some(receiver)));
+    out.push_str(&symbol_detail(project, ix, def_file, def, opts, Some(receiver)));
     Some(out)
 }
 
@@ -1173,8 +1216,15 @@ fn find_symbols<'a>(ix: &'a Index, query: &str) -> Vec<(&'a str, &'a Symbol)> {
             .flat_map(|(f, p)| p.symbols.iter().map(move |s| (f.as_str(), s)))
     };
     if let Some((file, name)) = query.rsplit_once('#') {
-        return all()
+        let exact: Vec<_> = all()
             .filter(|(f, s)| *f == file && s.name == name)
+            .collect();
+        if !exact.is_empty() {
+            return exact;
+        }
+        // `file#init` for the method `Project.init` in that file.
+        return all()
+            .filter(|(f, s)| *f == file && s.name.rsplit_once('.').is_some_and(|(_, m)| m == name))
             .collect();
     }
     let exact: Vec<_> = all().filter(|(_, s)| s.name == query).collect();
@@ -1186,15 +1236,38 @@ fn find_symbols<'a>(ix: &'a Index, query: &str) -> Vec<(&'a str, &'a Symbol)> {
         .collect()
 }
 
+/// One symbol for `query` (as `caldec query` resolves names), or an error
+/// that lists the candidates.
+pub fn one_symbol<'a>(ix: &'a Index, query: &str) -> Result<(&'a str, &'a Symbol)> {
+    match find_symbols(ix, query)[..] {
+        [one] => Ok(one),
+        [] => bail!("no symbol named {query:?} (`caldec query {query}` searches for it)"),
+        ref many => {
+            let list: Vec<String> = many.iter().map(|(f, s)| format!("{f}#{}", s.name)).collect();
+            bail!("{query:?} names {} symbols: {}; give one as '<file>#<name>'", many.len(), list.join(", "))
+        }
+    }
+}
+
+/// The lines a change to `file#s` touches: definition, imports, calls, and
+/// plain mentions when the name is unique. Used by `caldec rename`.
+pub fn sites<'a>(project: &Project, ix: &'a Index, file: &'a str, s: &'a Symbol) -> Sites<'a> {
+    collect_sites(project, ix, file, s)
+}
+
 /// `receiver`: the subclass an inherited method is shown for (see
 /// [`callees_in_order`]).
 fn symbol_detail(
+    project: &Project,
     ix: &Index,
     file: &str,
     s: &Symbol,
     opts: Opts,
     receiver: Option<(&str, &str)>,
 ) -> String {
+    if opts.sites {
+        return edit_map(project, ix, file, s, opts);
+    }
     let id = graph::symbol_id(file, &s.name);
     let mut out = String::new();
     let lines = if s.lines.0 == s.lines.1 {
@@ -1224,7 +1297,7 @@ fn symbol_detail(
         .map(|e| {
             (
                 ix.owner(&e.from).unwrap_or(&e.from),
-                format!("{}:{}", ix.label(&e.from, file), e.detail),
+                format!("{}:{}", ix.label(&e.from, file), first_line(&e.detail)),
             )
         })
         .collect();
@@ -1280,6 +1353,160 @@ fn symbol_detail(
     }
     out
 }
+
+/// Site lines shown before cutting (`--all` shows every one).
+const SITES_MAX: usize = 120;
+/// Characters of a site line's text shown.
+const SITE_TEXT_MAX: usize = 160;
+
+/// The first line of a call edge's detail (every call line, comma-separated).
+fn first_line(detail: &str) -> &str {
+    detail.split(',').next().unwrap_or("")
+}
+
+fn read_lines(project: &Project, file: &str) -> Option<Vec<String>> {
+    let text = std::fs::read_to_string(project.root().join(file)).ok()?;
+    Some(text.lines().map(str::to_string).collect())
+}
+
+/// True if `name` occurs in `line` as a whole word.
+fn has_word(line: &str, name: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    line.match_indices(name).any(|(i, _)| {
+        !line[..i].chars().next_back().is_some_and(word)
+            && !line[i + name.len()..].chars().next().is_some_and(word)
+    })
+}
+
+/// `--sites`: every place a change to the symbol has to touch, with the text
+/// of each line, grouped by file: its definition, the imports of it, every
+/// call. When its name is unique in the project, other lines that mention
+/// it in those files too (type annotations, comments, strings).
+/// The lines a change to a symbol touches (see [`edit_map`]).
+pub struct Sites<'a> {
+    /// file -> line -> what it is (`def`, `call`, `import`, `text`).
+    pub lines: BTreeMap<&'a str, BTreeMap<usize, &'static str>>,
+    /// Each listed file's lines.
+    pub texts: BTreeMap<&'a str, Vec<String>>,
+    /// The short name is unique in the project, so plain mentions are included.
+    pub unique: bool,
+    /// The name as written at each site (`find` for `UserRepo.find`).
+    pub short: &'a str,
+}
+
+fn collect_sites<'a>(project: &Project, ix: &'a Index, file: &'a str, s: &'a Symbol) -> Sites<'a> {
+    let id = graph::symbol_id(file, &s.name);
+    // file -> line -> what it is
+    let mut sites: BTreeMap<&str, BTreeMap<usize, &'static str>> = BTreeMap::new();
+    let short = s.name.rsplit('.').next().unwrap_or(&s.name);
+    // The line that names it, past any attributes or decorators.
+    let def_line = read_lines(project, file)
+        .and_then(|lines| (s.lines.0..=s.lines.1).find(|&n| lines.get(n - 1).is_some_and(|l| has_word(l, short))))
+        .unwrap_or(s.lines.0);
+    sites.entry(file).or_default().insert(def_line, "def");
+    for e in ix.edges_into(&id) {
+        let from = ix.owner(&e.from).unwrap_or(&e.from);
+        match e.kind {
+            EdgeKind::Call => {
+                for l in e.detail.split(',').filter_map(|l| l.parse().ok()) {
+                    sites.entry(from).or_default().insert(l, "call");
+                }
+            }
+            EdgeKind::Ref => {
+                if let Ok(l) = e.detail.parse() {
+                    sites.entry(from).or_default().entry(l).or_insert("import");
+                }
+            }
+            EdgeKind::Import => {}
+        }
+    }
+    let unique = ix
+        .facts
+        .values()
+        .flat_map(|p| &p.symbols)
+        .filter(|o| o.name.rsplit('.').next() == Some(short))
+        .count()
+        == 1;
+    let mut texts: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let files: Vec<&str> = sites.keys().copied().collect();
+    for f in files {
+        let Some(lines) = read_lines(project, f) else {
+            continue;
+        };
+        if unique {
+            let entry = sites.entry(f).or_default();
+            for (i, l) in lines.iter().enumerate() {
+                if has_word(l, short) {
+                    entry.entry(i + 1).or_insert("text");
+                }
+            }
+        }
+        texts.insert(f, lines);
+    }
+    Sites {
+        lines: sites,
+        texts,
+        unique,
+        short,
+    }
+}
+
+fn edit_map(project: &Project, ix: &Index, file: &str, s: &Symbol, opts: Opts) -> String {
+    let id = graph::symbol_id(file, &s.name);
+    let Sites {
+        lines: sites,
+        texts,
+        unique,
+        short,
+    } = collect_sites(project, ix, file, s);
+    let total: usize = sites.values().map(|m| m.len()).sum();
+    let mut out = String::new();
+    let span = if s.lines.0 == s.lines.1 {
+        s.lines.0.to_string()
+    } else {
+        format!("{}-{}", s.lines.0, s.lines.1)
+    };
+    let _ = writeln!(out, "{id} :{span}\nsites ({total} in {}):", plural(sites.len(), "file"));
+    let mut shown = 0;
+    'files: for (f, lines) in &sites {
+        let _ = writeln!(out, "{f}");
+        for (n, what) in lines {
+            if !opts.all && shown == SITES_MAX {
+                break 'files;
+            }
+            let text = texts
+                .get(f)
+                .and_then(|t| t.get(n - 1))
+                .map_or(String::new(), |l| cut(l.trim(), SITE_TEXT_MAX));
+            let _ = writeln!(out, " {n} {what}  {text}");
+            shown += 1;
+        }
+    }
+    out.push_str(&more_line(total, shown));
+    if unique {
+        out.push_str("text: other lines in these files that mention the name\n");
+    } else {
+        let _ = writeln!(
+            out,
+            "only calls and imports are listed: `{short}` names other symbols too, so plain mentions (types, comments) aren't"
+        );
+    }
+    out.push_str("calls are matched by name: dynamic or inherited calls may be missing\n");
+    if total >= APPLY_HINT_SITES {
+        out.push_str(APPLY_HINT);
+    }
+    out
+}
+
+/// With this many sites, point to `caldec apply` right where the agent is
+/// about to make many small edits. (Measured: put here, agents that batch
+/// use it, and agents that don't ignore it at no cost; put in AGENTS.md
+/// instead, it made smaller models do more work.)
+pub const APPLY_HINT_SITES: usize = 6;
+const APPLY_HINT: &str = "to change many of these lines, use one `caldec apply <<'CAL'` ... `CAL` call instead of one edit per line, \
+with lines `path:N new text` (replace), `path:N+ text` (insert after), `path:N-` (delete), \
+numbered as above; text without leading spaces keeps the line's indent. \
+Run it as a command on its own (nothing chained). Refused, writing nothing, if a file changed since this listing.\n";
 
 // ---- dispatch ----
 

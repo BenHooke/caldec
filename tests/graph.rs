@@ -139,13 +139,13 @@ fn fixture_graph_edges() {
                 "src/service.ts#Svc.go",
                 "14"
             ),
-            // `util.helper()` and `h()` both reach helper; the first line wins.
+            // `util.helper()` and `h()` both reach helper: every call line is kept.
             e(
                 "call",
                 "i",
                 "src/service.ts#Svc.run",
                 "src/util.ts#helper",
-                "15"
+                "15,16"
             ),
             e(
                 "call",

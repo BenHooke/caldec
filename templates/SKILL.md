@@ -34,7 +34,8 @@ in `.caldec/`, so it's safe in read-only tasks.
 | Where is X defined, what calls it, what does it call? | `caldec query <symbol>` |
 | Don't know the exact name | `caldec query <fragment>` (substring search ignoring case and `_`/`-`, most used first; a bare file name like `user.service.ts` works too) |
 | How does feature X work / trace a flow | `caldec query <entry symbol>`, follow `calls` and `callers` |
-| What breaks if I change X? | `caldec query <symbol>`, then grep for the name |
+| What breaks if I change X? / Change a signature | `caldec query --sites <symbol>`: definition, imports and every call line, with its text |
+| Rename a symbol | `caldec rename <symbol> <NewName>`: one call; only that symbol's uses change |
 | Config values, env vars, string literals, comments, docs, other languages | Grep / Read directly (Caldec doesn't index text) |
 | What a function body actually does | read its line range |
 
@@ -45,11 +46,16 @@ in `.caldec/`, so it's safe in read-only tasks.
 2. **Narrow down.** Follow the `next:` hint: a directory, then a file, then a symbol.
 3. **Read only what you'll change.** Every entry starts with a line range. Read
    those lines (e.g. with an offset and limit), not the whole file.
-4. **Check impact before changing an interface.** Query the symbol for its
-   callers and importers. Calls are inferred by name, so also grep for the
-   name before changing a signature or deleting a symbol.
-5. **Edit source files directly**, with your normal tools. Caldec doesn't
-   write code yet. The next `caldec query` picks up your edits on its own.
+4. **Before changing an interface**, run `caldec query --sites <symbol>`: its
+   definition, imports and every call, each with its line text, so you can
+   edit without reading the files first. Calls are inferred by name, so for a
+   deletion, grep too if a dynamic use might be missing. To rename, use
+   `caldec rename <symbol> <NewName>` instead: it edits every one of those
+   lines in one call, and tells you what it didn't cover.
+5. **Edit source files directly**, with your normal tools, apart from
+   `caldec rename` (and `caldec apply`, which `--sites` suggests when there
+   are many lines to change). The next `caldec query` picks up your edits on
+   its own.
 
 ## Targets
 

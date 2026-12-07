@@ -523,7 +523,7 @@ impl<'s> Extractor<'s> {
 
     /// Every call, `new`, and JSX component element in the file, attributed
     /// to the innermost symbol body containing it, deduplicated per
-    /// (caller, callee).
+    /// (caller, callee, line): every call line is kept for the edit map.
     fn calls(&self, root: Node) -> Vec<Call> {
         let mut out: Vec<Call> = Vec::new();
         let mut seen = HashSet::new();
@@ -547,8 +547,8 @@ impl<'s> Extractor<'s> {
             };
             if let Some(callee) = callee {
                 let caller = self.owner_of(node.start_byte());
-                if seen.insert((caller.clone(), callee.clone())) {
-                    let line = node.start_position().row + 1;
+                let line = node.start_position().row + 1;
+                if seen.insert((caller.clone(), callee.clone(), line)) {
                     out.push(Call {
                         line,
                         caller,

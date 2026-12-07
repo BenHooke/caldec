@@ -6,6 +6,7 @@
 //! See `checklist.md`.
 
 pub mod agents;
+pub mod apply;
 pub mod graph;
 pub mod index;
 pub mod lang;

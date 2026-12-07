@@ -216,7 +216,7 @@ fn long_user_lists_are_summarized_by_directory() {
     );
 
     let ix = Index::load(&p).unwrap();
-    let all = query::run(&p, &ix, &Target::Symbol("core".into()), Opts { all: true }).unwrap();
+    let all = query::run(&p, &ix, &Target::Symbol("core".into()), Opts { all: true, ..Opts::default() }).unwrap();
     assert!(all.contains("app/api/r0.ts:2"), "{all}");
     assert!(!all.contains("--all to list"));
 }
@@ -603,7 +603,7 @@ fn caller_summaries_drill_into_the_dominant_directory_and_all_lists_one_per_line
         &p,
         &ix,
         &Target::Symbol("useThing".into()),
-        Opts { all: true },
+        Opts { all: true, ..Opts::default() },
     )
     .unwrap();
     assert!(
@@ -615,4 +615,81 @@ fn caller_summaries_drill_into_the_dominant_directory_and_all_lists_one_per_line
         20,
         "{all}"
     );
+}
+
+#[test]
+fn sites_list_every_definition_import_and_call_line() {
+    let (_tmp, p) = fixture();
+    let ix = Index::load(&p).unwrap();
+    let sites = Opts { sites: true, ..Opts::default() };
+    let out = query::run(&p, &ix, &Target::Symbol("helper".into()), sites).unwrap();
+    assert!(out.starts_with("src/util.ts#helper :1\nsites (4 in 2 files):\n"), "{out}");
+    assert!(out.contains("src/service.ts\n 2 import  import { helper } from './util';\n"), "{out}");
+    // Both calls, not just the first per caller.
+    assert!(out.contains(" 12 call  helper();\n"), "{out}");
+    assert!(out.contains(" 16 call  helper();\n"), "{out}");
+    assert!(out.contains("src/util.ts\n 1 def  export function helper() {}\n"), "{out}");
+}
+
+#[test]
+fn sites_add_plain_mentions_only_for_unique_names() {
+    let (_tmp, p) = fixture();
+    let ix = Index::load(&p).unwrap();
+    let sites = Opts { sites: true, ..Opts::default() };
+    // `User` is unique: its use as a return type in service.ts is listed.
+    let out = query::run(&p, &ix, &Target::Symbol("User".into()), sites).unwrap();
+    assert!(out.contains(" 11 text  ): User {\n"), "{out}");
+    assert!(out.contains("text: other lines in these files that mention the name\n"), "{out}");
+    // A name two symbols share: only real calls and imports.
+    let tmp = TempDir::new().unwrap();
+    let d = tmp.path();
+    let p = Project::init(d).unwrap().0;
+    write(&d.join("a.ts"), "export function go() {}\n");
+    write(&d.join("b.ts"), "export class B { go() {} }\n");
+    write(&d.join("c.ts"), "import { go } from './a';\n// go somewhere\ngo();\n");
+    index::run(&p).unwrap();
+    let ix = Index::load(&p).unwrap();
+    let out = query::run(&p, &ix, &Target::Symbol("a.ts#go".into()), sites).unwrap();
+    assert!(out.contains("c.ts\n 1 import  import { go } from './a';\n 3 call  go();\n"), "{out}");
+    assert!(!out.contains("go somewhere"), "{out}");
+    assert!(out.contains("only calls and imports are listed"), "{out}");
+}
+
+#[test]
+fn many_sites_point_to_caldec_apply() {
+    let (_tmp, p) = fixture();
+    let ix = Index::load(&p).unwrap();
+    let sites = Opts { sites: true, ..Opts::default() };
+    // 4 sites: below the threshold, no hint.
+    let out = query::run(&p, &ix, &Target::Symbol("helper".into()), sites).unwrap();
+    assert!(!out.contains("caldec apply"), "{out}");
+    let tmp = TempDir::new().unwrap();
+    let d = tmp.path();
+    let p = Project::init(d).unwrap().0;
+    let calls = "go();\n".repeat(query::APPLY_HINT_SITES);
+    write(&d.join("a.ts"), &format!("export function go() {{}}\nfunction f() {{\n{calls}}}\n"));
+    index::run(&p).unwrap();
+    let ix = Index::load(&p).unwrap();
+    let out = query::run(&p, &ix, &Target::Symbol("go".into()), sites).unwrap();
+    assert!(out.lines().last().unwrap().starts_with("to change many of these lines, use one `caldec apply"), "{out}");
+}
+
+#[test]
+fn file_view_names_repeated_calls() {
+    let tmp = TempDir::new().unwrap();
+    let d = tmp.path();
+    let p = Project::init(d).unwrap().0;
+    write(&d.join("log.ts"), "export function log() {}\nexport function once() {}\n");
+    // `log` on 5 lines across two functions; `once` on 1.
+    write(
+        &d.join("a.ts"),
+        "import { log, once } from './log';\nfunction f() {\nlog();\nlog();\nlog();\n}\nfunction g() {\nlog();\nlog(); log();\nonce();\n}\n",
+    );
+    index::run(&p).unwrap();
+    let ix = Index::load(&p).unwrap();
+    let out = query::run(&p, &ix, &Target::File("a.ts".into()), Opts::default()).unwrap();
+    assert!(out.contains("repeated calls: log ×5 (`caldec query --sites <name>`"), "{out}");
+    assert!(!out.contains("once ×"), "{out}");
+    let out = query::run(&p, &ix, &Target::File("log.ts".into()), Opts::default()).unwrap();
+    assert!(!out.contains("repeated calls"), "{out}");
 }

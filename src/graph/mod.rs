@@ -34,7 +34,7 @@ const GRAPH_FILE: &str = "index/graph";
 const HEADER: &str = "caldec-graph 1";
 /// Version of the resolver that produced the graph. When it changes, the graph
 /// is rebuilt from the stored facts (no re-parsing). Edge format: `HEADER`.
-const RESOLVER_VERSION: &str = "8";
+const RESOLVER_VERSION: &str = "9";
 const RESOLVER_VERSION_FILE: &str = "index/graph-version";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -123,7 +123,7 @@ same `.sym` file but are shown resolved by `caldec graph`.
 
 A supported file with no symbols prints nothing and exits `0`.
 
-### `caldec query [<target>] [--all] [--no-refresh]`
+### `caldec query [<target>] [--all] [--sites] [--no-refresh]`
 
 The agent-facing view of the index. Four levels, chosen by the argument:
 
@@ -248,6 +248,31 @@ calls (1): UserRepo.load:3
 | `imported, not called, by (N):` | files that import it but don't call it |
 | `no known users ...` | nothing references or calls it |
 
+**`--sites`: the edit map.** For a symbol, every line a change to it has to
+touch, with the line's text, grouped by file: its definition (`def`, the line
+that names it), the imports of it (`import`) and every call (`call`, not just
+the first per caller). When the symbol's own name is unique in the project,
+other lines in those files that mention it as a word are added (`text`:
+type annotations, comments, strings). Up to 120 lines; `--all` for every one.
+
+```
+src/util.ts#helper :1
+sites (4 in 2 files):
+src/service.ts
+ 2 import  import { helper } from './util';
+ 12 call  helper();
+ 16 call  helper();
+src/util.ts
+ 1 def  export function helper() {}
+only calls and imports are listed: ...   (or `text: ...` when the name is unique)
+calls are matched by name: dynamic or inherited calls may be missing
+```
+
+With 6 or more sites, one more line points to `caldec apply` (below): the
+batch form, in one sentence, at the moment many small edits are about to be
+made. It's here rather than in AGENTS.md because, measured, agents that
+batch picked it up here, and in AGENTS.md it made smaller models do more work.
+
 Lookup: `file#name` is exact; otherwise symbols whose full name matches
 (`UserRepo`, `UserRepo.find`); otherwise members whose own name matches
 (`find`). More than one match lists the candidates:
@@ -271,6 +296,45 @@ no symbol named "workspacecache"; 653 contain it (most used first):
  ...
  +638 more
 next: caldec query <name> (or '<file>#<name>' when it has a path)
+```
+
+### `caldec apply` (batch from stdin)
+
+Many line edits in one call, numbered as `--sites` or a file view printed them:
+
+```
+caldec apply <<'CAL'
+src/a.ts:12 const x = load(id, opts);     replace line 12
+src/b.ts:3+ import { load } from './a';   insert after line 3 (0+ = at the top)
+src/b.ts:40-                              delete line 40
+CAL
+```
+
+All line numbers refer to the files before the batch, so order doesn't matter.
+Text without leading whitespace takes the indentation of the line it replaces
+or follows. Line endings and a missing final newline are kept. Nothing is
+written unless every file passes these checks:
+- Caldec tracks it;
+- its content hash matches the index, so the numbers are not stale;
+- no line is replaced or deleted twice;
+- the result has no more syntax errors than before, for languages Caldec
+  parses.
+
+The path also can't be inside `.caldec/`, go through a symlink or into a
+nested project. Then every file is written atomically and the index is updated.
+
+```
+applied 5 edits in 2 files: src/a.ts (2) src/b.ts (3)
+lines were inserted or deleted: query again for current line numbers
+```
+
+The second line appears only when lines were inserted or deleted.
+
+Errors (exit code 1, nothing written):
+
+```
+error: src/b.ts changed since Caldec last read it, so its line numbers may be stale: run `caldec query --sites <Name>` or `caldec query src/b.ts` again, then apply
+error: src/b.ts: the result doesn't parse (unbalanced brackets or a cut statement?); nothing was written. Check this file's edits: 33+, 44, 50
 ```
 
 ### `caldec graph <file>`
@@ -363,7 +427,7 @@ Any number of `warning:` lines may come first.
     ├── version                # symbol index format version
     ├── graph                  # resolved edges between files and symbols
     ├── deps                   # what each file's resolution depended on
-    ├── graph-version          # resolver version (`RESOLVER_VERSION`, now 7) that built graph + deps
+    ├── graph-version          # resolver version (`RESOLVER_VERSION`, now 9) that built graph + deps
     └── files/
         └── <path>.sym         # one per parsed source file, mirroring the tree
 ```
@@ -617,7 +681,7 @@ A file's own symbols are not edges here. They are the symbol records in its
 |---|---|---|---|
 | `import` | file → file or package | `c` | Imported names, comma-separated, merged across statements (`default`, `*` as in `imp`). Empty for side-effect imports. |
 | `ref` | file → symbol | `c` | Line of the import. An imported or re-exported name resolved to its definition, following re-exports. |
-| `call` | symbol or file → symbol | `i` | Line of the first call. A file as `from` means module-level code. |
+| `call` | symbol or file → symbol | `i` | Every line with such a call, ascending and comma-separated (`15,16`). A file as `from` means module-level code. |
 
 **Confidence**
 
@@ -790,7 +854,7 @@ Both are tracked like any other project file.
 | `caldec-sym 3` | header of every `.sym` file | any `.sym` record format changes |
 | `caldec-graph 1` | header of `.caldec/index/graph` | the edge line format changes |
 | `caldec-deps 1` | header of `.caldec/index/deps` | the deps record format changes |
-| `INDEX_VERSION` (`9`) | `.caldec/index/version` | the `.sym` format **or** extraction rules change (forces a full re-parse) |
+| `INDEX_VERSION` (`10`) | `.caldec/index/version` | the `.sym` format **or** extraction rules change (forces a full re-parse) |
 | `version=1` | `.caldec/config` | the config format changes |
 
 ---

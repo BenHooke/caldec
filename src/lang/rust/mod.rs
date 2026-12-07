@@ -474,15 +474,16 @@ impl<'s> Extractor<'s> {
 
     /// Every call, struct literal and macro invocation (plus calls written
     /// inside macro arguments), attributed to the innermost symbol body
-    /// containing it, deduplicated per (caller, callee).
+    /// containing it, deduplicated per (caller, callee, line).
     fn calls(&self, root: Node) -> Vec<Call> {
         let mut out: Vec<Call> = Vec::new();
         let mut seen = HashSet::new();
         let mut add = |at: Node, callee: String| {
             let caller = self.owner_of(at.start_byte());
-            if seen.insert((caller.clone(), callee.clone())) {
+            let line = at.start_position().row + 1;
+            if seen.insert((caller.clone(), callee.clone(), line)) {
                 out.push(Call {
-                    line: at.start_position().row + 1,
+                    line,
                     caller,
                     callee,
                 });

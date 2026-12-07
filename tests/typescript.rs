@@ -500,10 +500,11 @@ class D extends B { constructor() { super(); } }";
 }
 
 #[test]
-fn call_lines_are_the_first_occurrence() {
-    let p = facts("function f() {\n  g();\n  g();\n}");
-    assert_eq!(p.calls.len(), 1);
-    assert_eq!(p.calls[0].line, 2);
+fn every_call_line_is_kept_once() {
+    // Two calls on separate lines, and two on one line (kept once).
+    let p = facts("function f() {\n  g();\n  g(); g();\n}");
+    let lines: Vec<usize> = p.calls.iter().map(|c| c.line).collect();
+    assert_eq!(lines, [2, 3]);
 }
 
 /// Tracked files for resolver tests: path → contents.

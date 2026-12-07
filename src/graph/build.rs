@@ -207,7 +207,8 @@ struct Builder<'a> {
     imports: BTreeMap<(String, String), Vec<String>>,
     /// (from, to) → first line
     refs: BTreeMap<(String, String), usize>,
-    calls: BTreeMap<(String, String), usize>,
+    /// (from, to) → every line with such a call, ascending
+    calls: BTreeMap<(String, String), BTreeSet<usize>>,
     unresolved: usize,
 }
 
@@ -310,11 +311,10 @@ impl<'a> Builder<'a> {
                     .caller
                     .as_ref()
                     .map_or_else(|| path.to_string(), |c| symbol_id(path, c));
-                let line = self
-                    .calls
+                self.calls
                     .entry((from, symbol_id(&file, &sym)))
-                    .or_insert(call.line);
-                *line = (*line).min(call.line);
+                    .or_default()
+                    .insert(call.line);
             }
         }
     }
@@ -583,12 +583,15 @@ impl<'a> Builder<'a> {
                 line.to_string(),
             ));
         }
-        for (k, line) in self.calls {
+        for (k, lines) in self.calls {
+            // Every call line, comma-separated: the first is the one shown in
+            // caller lists, all of them make up the edit map (`--sites`).
+            let lines: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
             edges.push(edge(
                 EdgeKind::Call,
                 k,
                 Confidence::Inferred,
-                line.to_string(),
+                lines.join(","),
             ));
         }
         edges

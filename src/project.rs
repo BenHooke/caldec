@@ -160,6 +160,43 @@ impl Project {
         write_atomic(&path, contents)
     }
 
+    /// Read a project source file (`caldec apply`), with the checks of
+    /// [`Project::write_source`]. `None` if it doesn't exist.
+    pub fn read_source(&self, rel: &str) -> Result<Option<Vec<u8>>> {
+        let path = self.resolve_source(rel)?;
+        read_optional(&path)
+    }
+
+    /// Atomically overwrite an existing project source file (`caldec apply`).
+    ///
+    /// The third and last kind of write: never inside `.caldec/`, never
+    /// through a symlink, never into a nested project, never outside the
+    /// root, and only a file that already exists (new files are the
+    /// agent's editor's job). The caller checks that Caldec tracks it.
+    pub fn write_source(&self, rel: &str, contents: &[u8]) -> Result<()> {
+        let path = self.resolve_source(rel)?;
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+            bail!("refusing {rel:?}: not an existing regular file");
+        }
+        write_atomic(&path, contents)
+    }
+
+    fn resolve_source(&self, rel: &str) -> Result<PathBuf> {
+        if Path::new(rel).components().next().is_some_and(|c| c.as_os_str() == MARKER) {
+            bail!("refusing {rel:?}: inside .caldec/");
+        }
+        let path = resolve_under(&self.root, rel, false, "source file")?;
+        for dir in path.ancestors().skip(1) {
+            if dir == self.root {
+                break;
+            }
+            if is_project_root(dir) {
+                bail!("refusing {}: inside a nested caldec project", path.display());
+            }
+        }
+        Ok(path)
+    }
+
     /// Read `<root>/<rel>` for one of [`AGENT_WRITABLE`]. `None` if it doesn't exist.
     pub fn read_agent_file(&self, rel: &str) -> Result<Option<Vec<u8>>> {
         let path = self.resolve_agent_file(rel, false)?;

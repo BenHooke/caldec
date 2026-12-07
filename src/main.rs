@@ -46,9 +46,25 @@ enum Command {
         /// List every entry instead of summarizing long lists by directory
         #[arg(long)]
         all: bool,
+        /// For a symbol: every line a change to it has to touch (definition,
+        /// imports, calls), with the line's text
+        #[arg(long)]
+        sites: bool,
         /// Accepted out of grep habit: name searches already ignore case
         #[arg(short = 'i', long = "ignore-case", hide = true)]
         _ignore_case: bool,
+    },
+    /// Apply many small line edits at once, read from stdin: `path:N text`
+    /// replaces line N, `path:N+ text` inserts after it, `path:N-` deletes it.
+    /// Line numbers are those of the file before the batch
+    Apply,
+    /// Rename a symbol at its definition, imports, calls and (when its name
+    /// is unique) other mentions, in every indexed file
+    Rename {
+        /// The symbol, as `caldec query` takes it (`Name` or `file#Name`)
+        name: String,
+        /// Its new name
+        new_name: String,
     },
     /// Print the graph edges into and out of a file and its symbols
     Graph {
@@ -136,6 +152,7 @@ fn run(cli: Cli) -> Result<()> {
             target,
             no_refresh,
             all,
+            sites,
             _ignore_case,
         } => {
             let project = Project::discover(&cwd)?;
@@ -148,9 +165,20 @@ fn run(cli: Cli) -> Result<()> {
             let ix = query::Index::load(&project)?;
             print!(
                 "{}",
-                query::run(&project, &ix, &target, query::Opts { all })?
+                query::run(&project, &ix, &target, query::Opts { all, sites })?
             );
             ix.leak();
+        }
+        Command::Apply => {
+            let project = Project::discover(&cwd)?;
+            let mut batch = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut batch)
+                .context("cannot read the batch from stdin")?;
+            print!("{}", caldec::apply::run(&project, &batch)?);
+        }
+        Command::Rename { name, new_name } => {
+            let project = Project::discover(&cwd)?;
+            print!("{}", caldec::apply::rename(&project, &name, &new_name)?);
         }
         Command::Graph { file } => {
             let project = Project::discover(&cwd)?;

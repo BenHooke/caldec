@@ -548,8 +548,18 @@ pub fn directory(ix: &Index, dir: &str) -> Result<String> {
             }
         }
     }
+    let only_dir = subdirs
+        .iter()
+        .next()
+        .filter(|(_, n)| subdirs.len() == 1 && **n * 10 >= under.len() * 9)
+        .map(|(d, _)| d.to_string());
     for (sub, n) in subdirs {
         let _ = writeln!(out, " {sub}/ {}", plural(n, "file"));
+    }
+    // `frontend/` with nothing but `src/`: what's in there is the answer.
+    if let Some(sub) = only_dir {
+        out.push_str(&directory(ix, &format!("{prefix}{sub}"))?);
+        return Ok(out);
     }
     let _ = writeln!(out, "next: caldec query {prefix}<file> | {prefix}<dir>/");
     Ok(out)
@@ -619,28 +629,127 @@ pub fn file(project: &Project, ix: &Index, path: &str, opts: Opts) -> Result<Str
 
     out.push_str(&repeated_calls(ix, path, parsed));
 
-    let containers: BTreeSet<&str> = parsed.symbols.iter().map(|s| s.name.as_str()).collect();
-    for s in parsed
-        .symbols
-        .iter()
-        .filter(|s| !shown_elsewhere(parsed, s))
-    {
-        let depth = match s.name.split_once('.') {
-            Some((container, _)) if containers.contains(container) => 1,
-            _ => 0,
-        };
-        let id = graph::symbol_id(path, &s.name);
-        out.push_str(&symbol_line(s, path, depth, ix.used_in(&id, path).len()));
-        let calls = callees(ix, &id, path);
-        if !calls.is_empty() {
-            let _ = writeln!(out, "{} → {}", " ".repeat(depth + 1), capped(&calls));
+    let mut symbols = outline(ix, path, parsed, Detail::Full);
+    if symbols.len() > OUTLINE_MAX && !opts.all {
+        for (detail, short) in [
+            (Detail::Fields, "fields"),
+            (Detail::Signatures, "fields and signatures"),
+            (Detail::NoCalls, "fields and signatures, no calls"),
+            (Detail::Names, "field and parameter names only, no calls"),
+        ] {
+            let shorter = outline(ix, path, parsed, detail);
+            if shorter.len() < symbols.len() {
+                symbols = format!("shortened: {short} (--all for everything)\n{shorter}");
+            }
+            if symbols.len() <= OUTLINE_MAX {
+                break;
+            }
         }
     }
+    out.push_str(&symbols);
     let module_calls = callees(ix, path, path);
     if !module_calls.is_empty() {
         let _ = writeln!(out, "module code → {}", capped(&module_calls));
     }
     Ok(out)
+}
+
+/// A file's outline is shortened, step by step, until it fits in this many
+/// bytes: past that, reading part of the file costs the same.
+const OUTLINE_MAX: usize = 3500;
+/// Characters of a signature in a shortened outline.
+const OUTLINE_SIG_MAX: usize = 90;
+
+/// How much of a file's symbols to show. Each also shortens what the ones
+/// before it do.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Detail {
+    Full,
+    /// A type's fields on one line, without line numbers.
+    Fields,
+    /// Parameters by name only.
+    Signatures,
+    /// What each symbol calls is left out.
+    NoCalls,
+    /// Fields by name only.
+    Names,
+}
+
+/// A signature with just its parameters' names: `get(State(state): State<App>,
+/// id: Uuid) -> User` becomes `get(State(state), id) -> User`.
+fn param_names(sig: &str) -> String {
+    let Some(open) = sig.find('(') else { return sig.to_string() };
+    // Not `matching_paren`: a Rust lifetime isn't an open quote.
+    let mut level = 0i32;
+    let close = sig[open..].find(|c| {
+        level += i32::from(c == '(') - i32::from(c == ')');
+        level == 0
+    });
+    let Some(close) = close.map(|i| open + i) else { return sig.to_string() };
+    let (mut names, mut depth, mut skip) = (String::new(), 0i32, false);
+    let mut prev = ' ';
+    for c in sig[open + 1..close].chars() {
+        match c {
+            '(' | '[' | '{' | '<' => depth += 1,
+            '>' if matches!(prev, '-' | '=') => {}
+            ')' | ']' | '}' | '>' => depth -= 1,
+            ',' if depth == 0 => skip = false,
+            ':' | '=' if depth == 0 => skip = true,
+            _ => {}
+        }
+        if !skip {
+            names.push(c);
+        }
+        prev = c;
+    }
+    let names = names.trim_end_matches([',', ' ']).replace(" ,", ",");
+    format!("{}{names}{}", &sig[..=open], &sig[close..])
+}
+
+fn outline(ix: &Index, path: &str, parsed: &Parsed, detail: Detail) -> String {
+    let containers: BTreeSet<&str> = parsed.symbols.iter().map(|s| s.name.as_str()).collect();
+    let mut out = String::new();
+    let mut fields: Vec<String> = Vec::new();
+    let flush = |out: &mut String, fields: &mut Vec<String>| {
+        if !fields.is_empty() {
+            let _ = writeln!(out, " {}", fields.join(", "));
+            fields.clear();
+        }
+    };
+    for s in parsed.symbols.iter().filter(|s| !shown_elsewhere(parsed, s)) {
+        let depth = match s.name.split_once('.') {
+            Some((container, _)) if containers.contains(container) => 1,
+            _ => 0,
+        };
+        if detail >= Detail::Fields && depth == 1 && s.kind == Kind::Field {
+            let sig = tidy(&s.signature);
+            let sig = field_sig(&sig, &s.name);
+            let sig = sig.strip_prefix("pub ").unwrap_or(sig).trim_end_matches([',', ';']);
+            fields.push(match detail {
+                Detail::Names => s.name.rsplit('.').next().unwrap_or(&s.name).to_string(),
+                // Without its default, unless that's all there is.
+                _ => cut(sig.split_once(" = ").filter(|(f, _)| f.contains(':')).map_or(sig, |(f, _)| f), OUTLINE_SIG_MAX),
+            });
+            continue;
+        }
+        flush(&mut out, &mut fields);
+        let id = graph::symbol_id(path, &s.name);
+        let used = ix.used_in(&id, path).len();
+        let line = symbol_line(s, path, depth, used);
+        if detail >= Detail::Signatures {
+            let used = if used > 0 { format!(" ←{used}") } else { String::new() };
+            let sig = line.trim_end().strip_suffix(&used).unwrap_or(&line);
+            let _ = writeln!(out, "{}{used}", cut(&param_names(sig), OUTLINE_SIG_MAX + 20));
+        } else {
+            out.push_str(&line);
+        }
+        let calls = if detail < Detail::NoCalls { callees(ix, &id, path) } else { Vec::new() };
+        if !calls.is_empty() {
+            let _ = writeln!(out, "{} → {}", " ".repeat(depth + 1), capped(&calls));
+        }
+    }
+    flush(&mut out, &mut fields);
+    out
 }
 
 /// `imports:` with one line per directory, so a long shared prefix is printed
@@ -667,6 +776,12 @@ fn imports_by_dir(entries: &[String]) -> String {
 }
 
 impl Index {
+    /// Whether `file` is in the directory the query names, if it names one.
+    fn in_scope(&self, file: &str) -> bool {
+        let rest = file.strip_prefix(self.scope.trim_end_matches('/'));
+        self.scope.is_empty() || rest.is_some_and(|r| r.is_empty() || r.starts_with('/'))
+    }
+
     /// Edges into `file#name`.
     fn edges_into_owned<'a>(&'a self, file: &str, name: &str) -> impl Iterator<Item = &'a Edge> {
         let id = graph::symbol_id(file, name);
@@ -917,20 +1032,39 @@ pub fn symbol(project: &Project, ix: &Index, query: &str, opts: Opts) -> Result<
     let matches = find_symbols(ix, query);
     // Uses of a field aren't in the index, and a match elsewhere isn't what
     // someone working in `backend/` is after: the source says more.
-    let elsewhere = !ix.scope.is_empty() && !matches.iter().any(|(f, _)| f.starts_with(&ix.scope));
+    let elsewhere = !matches.iter().any(|(f, _)| ix.in_scope(f));
+    let source = || topic(project, ix, query, opts, !elsewhere);
+    // Too much source: then the names there.
+    let names = || {
+        let any = elsewhere && !opts.sites && !query.contains(['/', '#']) && {
+            let needle = squash(query);
+            ix.facts.iter().any(|(f, p)| {
+                ix.in_scope(f) && (named_after(f, &needle) || p.symbols.iter().any(|s| squash(&s.name).contains(&needle)))
+            })
+        };
+        any.then(|| search_symbols(ix, query, opts).ok()).flatten()
+    };
     if !matches.is_empty()
         && (elsewhere || only_fields(&matches))
-        && let Some(out) = topic(project, ix, query, opts, !elsewhere)
+        && let Some(out) = source().or_else(names)
     {
         let ids: Vec<String> = matches.iter().map(|(f, s)| graph::symbol_id(f, &s.name)).collect();
-        return Ok(format!("{query:?} is {}; {out}", capped(&ids)));
+        let more = match ids.len().saturating_sub(3) {
+            0 => String::new(),
+            n => format!(" +{n} more"),
+        };
+        return Ok(format!("{query:?} is {}{more}; {out}", ids[..ids.len().min(3)].join(", ")));
     }
     match matches[..] {
         [] => {
             if let Some(out) = inherited(project, ix, query, opts) {
                 return Ok(out);
             }
-            match by_path_suffix(project, ix, query, opts)? {
+            let by_path = match (by_path_suffix(project, ix, query, opts), route_word(query)) {
+                (Err(_), Some(word)) => return symbol(project, ix, word, opts),
+                (found, _) => found?,
+            };
+            match by_path {
                 Some(out) => Ok(out),
                 None => match topic(project, ix, query, opts, true) {
             Some(out) => Ok(out),
@@ -1035,12 +1169,13 @@ fn topic(project: &Project, ix: &Index, query: &str, opts: Opts, widen: bool) ->
     // First, as the end is often cut off: is this all, and can it be edited from?
     let answer = |dir: &str, g: crate::gather::Gathered| {
         let place = if dir.is_empty() { String::new() } else { format!(" in {dir}/") };
-        let all = if g.complete { "complete, " } else { "" };
         let lines = g.text.lines().count();
-        format!(
-            "the source{place} that mentions {query:?}, {all}{lines} lines, exact: edit from it, no need to read these files (imports left out)\n{}",
-            g.text
-        )
+        let what = if g.complete {
+            format!("the source{place} that mentions {query:?}, complete, {lines} lines, exact: edit from it, no need to read these files (imports left out)")
+        } else {
+            format!("the main source{place} that mentions {query:?}, {lines} lines, exact: edit from it; the rest is listed at the end")
+        };
+        format!("{what}\n{}", g.text)
     };
     if opts.code {
         // Asked for source: whatever fits, the closest first.
@@ -1051,7 +1186,7 @@ fn topic(project: &Project, ix: &Index, query: &str, opts: Opts, widen: bool) ->
     // large project the definitions alone often say it can't.
     let lines: usize = named
         .iter()
-        .filter(|(f, _)| f.starts_with(ix.scope.as_str()))
+        .filter(|(f, _)| ix.in_scope(f))
         .filter(|(_, s)| matches!(s.kind, Kind::Function | Kind::Method | Kind::Class))
         .map(|(_, s)| s.lines.1 + 1 - s.lines.0)
         .sum();
@@ -1117,6 +1252,32 @@ fn details(project: &Project, ix: &Index, found: &[(&str, &Symbol)], opts: Opts)
 /// symbol). When nothing contains it, two fallbacks before an error:
 /// `Owner.member` with a real `Owner` lists its members, closest first; a
 /// name of several words (`ws_handler`) lists names sharing the most words.
+/// What a route is about: `agents` for `/agents`, `GET /agents/{id}` or
+/// `/api/agents/:id`. `None` if the query isn't written as a route.
+pub fn route_word(query: &str) -> Option<&str> {
+    let path = match query.trim().split_once(' ') {
+        Some((method, path)) if method.chars().all(|c| c.is_ascii_uppercase()) => path.trim(),
+        Some(_) => return None,
+        None => query.trim(),
+    };
+    let fixed = |p: &&str| p.len() > 2 && p.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'));
+    path.strip_prefix('/')?.split(['/', '?']).rfind(fixed)
+}
+
+/// Outlines of the files named after a word come with the names that contain
+/// it, if they fit in this many bytes: agents ask for them next, and another
+/// request costs about as much as 6 KB of output.
+const NAMED_OUTLINES_MAX: usize = 4000;
+
+/// A part of the file's name is the (squashed) word, or either's plural:
+/// `thread_service.py` and `threads.py` for `thread`.
+fn named_after(file: &str, needle: &str) -> bool {
+    let name = file.rsplit('/').next().unwrap_or(file);
+    let stem = name.split('.').next().unwrap_or(name);
+    let one = |w: &str| w.strip_suffix('s').unwrap_or(w).to_string();
+    !needle.is_empty() && (squash(stem) == needle || words(stem).iter().any(|w| one(w) == one(needle)))
+}
+
 fn search_symbols(ix: &Index, query: &str, opts: Opts) -> Result<String> {
     let raw = query.rsplit_once('#').map_or(query, |(_, n)| n);
     let needle = squash(raw);
@@ -1134,24 +1295,40 @@ fn search_symbols(ix: &Index, query: &str, opts: Opts) -> Result<String> {
         .filter(|(_, s)| !needle.is_empty() && squash(&s.name).contains(&needle))
         .map(|(f, s)| (0, f, s))
         .collect();
-    // A file named exactly like it is always worth showing; one whose name
-    // merely contains it only when no symbol does.
+    // A file named after it is always worth showing; one whose name merely
+    // contains it only when no symbol does.
     let mut files: Vec<&str> = ix
         .facts
         .keys()
         .map(String::as_str)
         .filter(|f| {
             let stem = stem(f);
-            !needle.is_empty() && (stem == needle || (hits.is_empty() && stem.contains(&needle)))
+            !needle.is_empty() && (named_after(f, &needle) || (hits.is_empty() && stem.contains(&needle)))
         })
         .collect();
-    let mut header = format!(
-        "no symbol named {query:?}; {} contain it (most used first):\n",
-        hits.len()
-    );
+    // What's in the directory the query names, unless nothing is.
+    let scoped = !ix.scope.is_empty()
+        && (hits.iter().any(|(_, f, _)| ix.in_scope(f)) || files.iter().any(|f| ix.in_scope(f)));
+    if scoped {
+        hits.retain(|(_, f, _)| ix.in_scope(f));
+        files.retain(|f| ix.in_scope(f));
+    }
+    let code = |f: &str| !crate::gather::is_test(f);
+    if files.iter().any(|f| code(f)) {
+        files.retain(|f| code(f));
+    }
+    if scoped && hits.iter().any(|(_, f, _)| code(f)) {
+        hits.retain(|(_, f, _)| code(f));
+    }
+    let mut header = if scoped {
+        format!("{} in {}/ contain {query:?} (most used first):\n", plural(hits.len(), "symbol"), ix.scope.trim_end_matches('/'))
+    } else {
+        format!("no symbol named {query:?}; {} contain it (most used first):\n", hits.len())
+    };
     let mut cap = SEARCH_MAX;
+    let closest = hits.is_empty() && files.is_empty();
     let query_words = words(raw);
-    if hits.is_empty() && files.is_empty() {
+    if closest {
         cap = CLOSEST_MAX;
         let owner = raw
             .rsplit_once('.')
@@ -1213,11 +1390,25 @@ fn search_symbols(ix: &Index, query: &str, opts: Opts) -> Result<String> {
             s.lines.0,
         )
     });
+    files.sort_by_key(|f| (stem(f) != needle, f.len(), *f));
+    let mut outlines = String::new();
+    if files.len() <= FILES_MAX && !closest && !opts.all {
+        for f in &files {
+            let _ = write!(outlines, "{f}:\n{}", outline(ix, f, &ix.facts[*f], Detail::NoCalls));
+        }
+    }
+    if outlines.len() > NAMED_OUTLINES_MAX {
+        outlines.clear();
+    }
     let mut out = if hits.is_empty() {
         format!("no symbol contains {query:?}\n")
     } else {
         header
     };
+    if !outlines.is_empty() {
+        hits.retain(|(_, _, f, _)| !files.contains(f));
+        cap = NAMES_MAX;
+    }
     let shown = if opts.all { hits.len() } else { cap };
     for (_, used, file, s) in hits.iter().take(shown) {
         // Unique names stand alone (`caldec query <name>` finds them).
@@ -1227,8 +1418,9 @@ fn search_symbols(ix: &Index, query: &str, opts: Opts) -> Result<String> {
         let _ = writeln!(out, " {label}  {sig}{}", used_suffix(*used));
     }
     out.push_str(&more_line(hits.len(), shown));
-    if !files.is_empty() {
-        files.sort_by_key(|f| (f.len(), *f));
+    if !outlines.is_empty() {
+        let _ = write!(out, "files named after it, outlined:\n{outlines}");
+    } else if !files.is_empty() {
         let shown = if opts.all { files.len() } else { FILES_MAX };
         let _ = writeln!(
             out,
@@ -1238,9 +1430,9 @@ fn search_symbols(ix: &Index, query: &str, opts: Opts) -> Result<String> {
         );
     }
     out.push_str(
-        "next: caldec query <name> | <file> (a name needs '<file>#<name>' when it has a path)\n",
+        "next: caldec query <name> <name> --code (their source, in one call) | <file> (write a name with a path as '<file>#<name>')\n",
     );
-    if !query.contains(['/', '#', '.']) {
+    if !scoped && !query.contains(['/', '#', '.']) {
         let _ = writeln!(out, "or: caldec query {query} <dir>/ (the source there that mentions it, if short)");
     }
     Ok(out)
@@ -1552,7 +1744,7 @@ fn symbol_detail(
         out.push_str("no known users (calls are matched by name; dynamic use isn't seen)\n");
     }
     if opts.code {
-        out.push_str(&code_lines(project, file, s, opts));
+        out.push_str(&code_lines(project, &ix.facts[file].symbols, file, s, opts));
     }
     out
 }
@@ -1560,25 +1752,41 @@ fn symbol_detail(
 /// `--code` shows at most this many source lines (`--all` for every one).
 const CODE_MAX_LINES: usize = 80;
 
-/// `code:` and the symbol's source lines, each as `<n> <text>`.
-fn code_lines(project: &Project, file: &str, s: &Symbol, opts: Opts) -> String {
+/// `code:` and the symbol's source lines, each as `<n> <text>`. A class that
+/// is too long stops at its first method: its members are listed above, and
+/// which of them matter only the reader knows.
+fn code_lines(project: &Project, symbols: &[Symbol], file: &str, s: &Symbol, opts: Opts) -> String {
     let Some(text) = read_lines(project, file) else {
         return String::new();
     };
     let (start, end) = (s.lines.0, s.lines.1.min(text.len()));
-    let last = if opts.all { end } else { end.min(start + CODE_MAX_LINES - 1) };
+    let mut last = if opts.all { end } else { end.min(start + CODE_MAX_LINES - 1) };
+    let method = symbols
+        .iter()
+        .filter(|m| m.kind == Kind::Method && m.name.strip_prefix(&s.name).is_some_and(|r| r.starts_with('.')))
+        .filter(|m| m.lines.0 > start && m.lines.1 <= end)
+        .min_by_key(|m| m.lines.0);
+    let by_method = method.filter(|m| last < end && m.lines.0 <= last);
+    if let Some(m) = by_method {
+        last = m.lines.0 - 1;
+        while last > start && text[last - 1].trim().is_empty() {
+            last -= 1;
+        }
+    }
+    if by_method.is_none() && last < end {
+        let lines = crate::fold::fold(&text, start, end, CODE_MAX_LINES);
+        return format!(
+            "code, folded ({} lines; read the ranges you need, or --all):\n{}\n",
+            end + 1 - start,
+            lines.join("\n")
+        );
+    }
     let mut out = String::from("code:\n");
     for n in start..=last {
         let _ = writeln!(out, "{n} {}", text[n - 1]);
     }
-    if last < end {
-        let _ = writeln!(
-            out,
-            "+{} more lines ({}-{}; --all shows them)",
-            end - last,
-            last + 1,
-            end
-        );
+    if let Some(m) = by_method {
+        let _ = writeln!(out, "its methods' source, several at once: caldec query {} {}.<other> --code", m.name, s.name);
     }
     out
 }

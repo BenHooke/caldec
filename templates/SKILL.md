@@ -91,6 +91,8 @@ in `.caldec/`, so it's safe in read-only tasks.
 - `--all` expands lists that were summarized (`(--all to list)`) or cut off
   (`+N more`), one entry per line. The summary's per-directory counts usually
   answer "where is it used?" without it.
+- Big file views are `shortened:` and long definitions `folded`: `12-40 fn run() { … }`
+  stands for lines 12-40. Read those ranges, or use `--all`.
 - `--no-refresh` skips the automatic index update. It's rarely needed.
 
 ## Reading the output

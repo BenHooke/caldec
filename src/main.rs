@@ -173,8 +173,9 @@ fn run(cli: Cli) -> Result<()> {
             // So does running it from there, which agents do all the time.
             let here = project.locate(&cwd, ".")?.filter(|d| d != ".").unwrap_or_default();
             let mut target = target;
+            let route = |w: &str| query::route_word(w).is_some() && !cwd.join(w).exists();
             ix.scope = match &target[..] {
-                [word, dir] if !word.contains('/') && cwd.join(dir).is_dir() && !ix.names(word) => {
+                [word, dir] if (!word.contains('/') || route(word)) && cwd.join(dir).is_dir() && !ix.names(word) => {
                     let dir = project_relative(&project, &cwd, Path::new(dir))?;
                     target.truncate(1);
                     dir
@@ -186,19 +187,19 @@ fn run(cli: Cli) -> Result<()> {
                 query::run(&project, &ix, &target, opts)
             };
             if target.len() <= 1 {
-                print!("{}", answer(target.first().map(String::as_str))?);
+                show(&answer(target.first().map(String::as_str))?);
             } else {
                 // Several targets: one answer each, a failed one doesn't stop the rest.
                 let mut failed = 0;
                 for (i, arg) in target.iter().enumerate() {
                     if i > 0 {
-                        println!();
+                        show("\n");
                     }
                     match answer(Some(arg)) {
-                        Ok(out) => print!("{out}"),
+                        Ok(out) => show(&out),
                         Err(e) => {
                             failed += 1;
-                            println!("{arg}: error: {e:#}");
+                            show(&format!("{arg}: error: {e:#}\n"));
                         }
                     }
                 }
@@ -229,6 +230,12 @@ fn run(cli: Cli) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Print an answer. Agents pipe them through `head`, which closes the pipe
+/// early: that's not an error, and `print!` would panic.
+fn show(text: &str) {
+    let _ = std::io::Write::write_all(&mut std::io::stdout(), text.as_bytes());
 }
 
 /// A user-supplied file path as a project-relative path (see [`Project::locate`]).

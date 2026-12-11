@@ -119,3 +119,35 @@ fn a_field_and_a_name_from_elsewhere_show_the_source() {
     // Nothing there mentions it: the symbol, as usual.
     assert!(ask(&files, "live", "web", false).unwrap().starts_with("api/m.py#live :4-5\n"));
 }
+
+#[test]
+fn a_word_in_another_style_and_longer_words() {
+    let files = [
+        ("a.py", "class Job:\n    due_date: str\n".to_string()),
+        ("b.ts", "export function show(dueDate: string) {\n  return dueDate;\n}\n".to_string()),
+        ("c.ts", "export function late() {\n  return overdueDateless;\n}\n".to_string()),
+    ];
+    let out = ask(&files, "due_date", "", false).unwrap();
+    assert!(out.contains("export function show(dueDate: string)"), "{out}");
+    assert!(!out.contains("function late") && out.contains("only inside a longer word: c.ts\n"), "{out}");
+    // Unless that's all there is.
+    let out = ask(&files[2..], "duedate", "", false).unwrap();
+    assert!(out.contains("function late"), "{out}");
+}
+
+#[test]
+fn a_main_file_that_is_one_long_definition_is_named() {
+    let step: String = (0..40).map(|i| format!("    if (badge{i}) {{\n      use(badge);\n      other();\n    }}\n")).collect();
+    let files = [
+        ("types.ts", "export interface Item {\n  badge: string\n}\n".to_string()),
+        ("a/Big.ts", format!("export function Big() {{\n  const run = () => {{\n{step}{step}{step}  }}\n}}\n")),
+        ("web/BadgeForm.ts", format!("export function Form() {{\n  const badge = 1\n  const save = () => {{\n{step}{step}  }}\n  return badge\n}}\n")),
+    ];
+    let out = ask(&files, "badge", "", false).unwrap();
+    // Named after the word, so it's the main file, although Big.ts has more mentions.
+    assert!(out.contains("\nmain file: web/BadgeForm.ts (326 lines, 5 KB, 162 mention it; not shown: to edit it, read it once, whole)\n"), "{out}");
+    assert!(!out.contains("== web/BadgeForm.ts") && out.contains("== types.ts\n"), "{out}");
+    // Not all of it, so it doesn't claim to be.
+    assert!(out.contains("the main source that mentions \"badge\"") && !out.contains("no need to read"), "{out}");
+    assert!(out.contains("a/Big.ts Big:1"), "{out}");
+}

@@ -402,7 +402,7 @@ fn name_search_ignores_separators_and_finds_modules() {
     }
     // A module name isn't a symbol, but its file is the answer.
     let out = names(&p, "service");
-    assert!(out.contains("files named like it: src/service.ts"), "{out}");
+    assert!(out.contains("files named after it, outlined:\nsrc/service.ts:\n"), "{out}");
 }
 
 #[test]
@@ -723,7 +723,8 @@ fn code_shows_numbered_source_capped() {
     let out = query::run(&p, &ix, &Target::Symbol("small".into()), code).unwrap();
     assert_eq!(out, "a.ts#small :1-3\nno known users (calls are matched by name; dynamic use isn't seen)\ncode:\n1 export function small() {\n2   return 1;\n3 }\n");
     let out = query::run(&p, &ix, &Target::Symbol("big".into()), code).unwrap();
-    assert!(out.contains("\n83   const v78 = 78;\n+22 more lines (84-105; --all shows them)\n"), "{out}");
+    assert!(out.contains("code, folded (102 lines; read the ranges you need, or --all):\n4 export function big() {\n"), "{out}");
+    assert!(out.ends_with("… (up to 105)\n"), "{out}");
     let all = Opts { code: true, all: true, ..Opts::default() };
     let out = query::run(&p, &ix, &Target::Symbol("big".into()), all).unwrap();
     assert!(out.ends_with("105 }\n"), "{out}");
@@ -750,4 +751,105 @@ fn names_can_be_written_as_in_code() {
         let out = query::run(&p, &ix, &Target::Symbol(name.into()), Opts::default()).unwrap();
         assert!(out.starts_with(&format!("{id} :")), "{name}: {out}");
     }
+}
+
+#[test]
+fn the_code_of_a_long_class_stops_at_its_methods() {
+    let body: String = (0..90).map(|i| format!("        x{i} = {i}\n")).collect();
+    let src = format!("class Big:\n    \"\"\"Does it.\"\"\"\n    LIMIT = 3\n\n    def first(self):\n{body}\n    def second(self):\n        return 2\n");
+    let small = "class Small:\n    def only(self):\n        return 1\n".to_string();
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("big.py"), src).unwrap();
+    std::fs::write(tmp.path().join("small.py"), small).unwrap();
+    let p = caldec::project::Project::init(tmp.path()).unwrap().0;
+    caldec::index::run(&p).unwrap();
+    let ix = caldec::query::Index::load(&p).unwrap();
+    let ask = |name: &str, all: bool| {
+        let opts = Opts { code: true, all, ..Opts::default() };
+        caldec::query::run(&p, &ix, &caldec::query::Target::Symbol(name.into()), opts).unwrap()
+    };
+    let out = ask("Big", false);
+    assert!(out.contains(" def second(self)"), "the outline stays: {out}");
+    assert!(out.ends_with("3     LIMIT = 3\nits methods' source, several at once: caldec query Big.first Big.<other> --code\n"), "{out}");
+    assert!(ask("Big", true).contains("x89 = 89"));
+    assert!(ask("Big.second", false).contains("        return 2\n"));
+    assert!(ask("Small", false).contains("        return 1\n"));
+}
+
+#[test]
+fn a_long_function_is_folded_to_its_outline() {
+    let inner = |n: usize| -> String { (0..n).map(|i| format!("    step{i}();\n")).collect() };
+    let src = format!(
+        "export function big() {{\n  const a = 1;\n\n  const save = () => {{\n{}  }};\n  if (a) {{\n    save();\n  }}\n  return a;\n}}\n",
+        inner(100)
+    );
+    let lines: Vec<String> = src.lines().map(str::to_string).collect();
+    let view = caldec::fold::fold(&lines, 1, lines.len(), 80);
+    assert_eq!(
+        view,
+        [
+            "1 export function big() {",
+            "2   const a = 1;",
+            "4-105   const save = () => { … };",
+            "106   if (a) {",
+            "107     save();",
+            "108   }",
+            "109   return a;",
+            "110 }",
+        ]
+    );
+    // What fits is shown as it is.
+    assert_eq!(caldec::fold::fold(&lines, 1, 4, 80).len(), 3);
+}
+
+#[test]
+fn a_big_files_outline_is_shortened() {
+    let tmp = TempDir::new().unwrap();
+    let d = tmp.path();
+    let p = Project::init(d).unwrap().0;
+    let fns: String = (0..60)
+        .map(|i| format!("pub fn handler_{i}(State(state): State<AppState>, f: fn(u8) -> u8, ids: HashMap<String, Vec<u32>>) -> Result<u32, String> {{\n    other()\n}}\n"))
+        .collect();
+    write(&d.join("src/big.rs"), &format!("pub struct Row {{\n    pub id: u32,\n    pub name: Option<String>,\n}}\nfn other() {{}}\n{fns}"));
+    write(&d.join("src/small.rs"), "pub struct Cell {\n    pub id: u32,\n}\n");
+    index::run(&p).unwrap();
+    let ix = Index::load(&p).unwrap();
+    let ask = |f: &str, all: bool| {
+        query::run(&p, &ix, &Target::File(f.into()), Opts { all, ..Opts::default() }).unwrap()
+    };
+    let out = ask("src/big.rs", false);
+    assert!(out.contains("\nshortened: "), "{out}");
+    assert!(out.contains("1-4 pub struct Row\n id, name\n"), "{out}");
+    assert!(out.contains("\n6-8 pub fn handler_0(State(state), f, ids) -> Result<u32, String>\n9-11 "), "{out}");
+    let all = ask("src/big.rs", true);
+    assert!(!all.contains("shortened") && all.contains(" 2 pub id: u32\n") && all.contains("→ other"), "{all}");
+    assert!(ask("src/small.rs", false).ends_with("1-3 pub struct Cell\n 2 pub id: u32\n"));
+}
+
+#[test]
+fn a_name_search_in_a_directory_stays_there() {
+    let tmp = TempDir::new().unwrap();
+    let d = tmp.path();
+    let p = Project::init(d).unwrap().0;
+    write(&d.join("web/src/Side.ts"), "export interface Side {\n  jobs: string[]\n}\n");
+    let filler: String = (0..90).map(|i| format!("    jobs = load_jobs({i}, 'a long enough line to make it too much source')\n")).collect();
+    write(&d.join("api/job_service.py"), &format!("class JobService:\n    def list(self, db: Db, limit: int = 5) -> list:\n        return []\n\ndef run_jobs():\n{filler}"));
+    write(&d.join("api/main.py"), &format!("def start():\n{filler}\ndef stop_jobs():\n{filler}"));
+    write(&d.join("api/tests/test_jobs.py"), "def test_jobs():\n    pass\n");
+    index::run(&p).unwrap();
+    let mut ix = Index::load(&p).unwrap();
+    ix.scope = "api".into();
+    let out = query::run(&p, &ix, &Target::Symbol("jobs".into()), Opts::default()).unwrap();
+    // The only symbol with that exact name is in web/, so it's just mentioned.
+    assert!(out.starts_with("\"jobs\" is web/src/Side.ts#Side.jobs; 4 symbols in api/ contain \"jobs\""), "{out}");
+    assert!(out.contains(" stop_jobs  def stop_jobs()\n") && !out.contains("test_jobs"), "{out}");
+    assert!(out.contains("files named after it, outlined:\napi/job_service.py:\n1-3 class JobService\n 2-3 def list(self, db, limit) -> list\n"), "{out}");
+    // A route is about its last fixed part.
+    for route in ["/jobs", "GET /jobs/{id}", "/api/jobs/:id?all=1"] {
+        assert_eq!(query::run(&p, &ix, &Target::Symbol(route.into()), Opts::default()).unwrap(), out, "{route}");
+    }
+    assert!(query::run(&p, &ix, &Target::Symbol("src/nope.ts".into()), Opts::default()).is_err());
+    // A directory that holds just one other: that one's content.
+    let out = query::run(&p, &ix, &Target::Directory("web".into()), Opts::default()).unwrap();
+    assert!(out.contains("web/src/ 1 code file\n Side.ts: Side\n"), "{out}");
 }

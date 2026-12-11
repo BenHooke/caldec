@@ -159,12 +159,21 @@ fn symbol_lookup_forms() {
     );
     index::run(&p).unwrap();
 
-    // A member name shared by two classes lists both.
+    // A member name shared by two classes describes both...
     let out = q(&p, Target::Symbol("find".into()));
     assert!(
         out.starts_with("2 symbols match \"find\" (most used first):\n"),
         "{out}"
     );
+    assert!(out.contains("src/models/user.ts#UserRepo.find :3\n"), "{out}");
+    assert!(out.contains("src/other.ts#Other.find :1\n"), "{out}");
+    // ... and one shared by many lists them.
+    for i in 0..4 {
+        write(&tmp.path().join(format!("src/o{i}.ts")), "export class O { find() {} }");
+    }
+    index::run(&p).unwrap();
+    let out = q(&p, Target::Symbol("find".into()));
+    assert!(out.starts_with("6 symbols match"), "{out}");
     assert!(
         out.contains(" src/models/user.ts#UserRepo.find  find(id: string): User ←1\n"),
         "{out}"
@@ -348,10 +357,17 @@ fn cwd_relative_paths_win_over_root_relative() {
     assert!(ok && out.starts_with("pkg/ "), "{out}");
 }
 
+/// The list of names that contain a word. On these small projects a plain
+/// query answers with the source instead (`tests/gather.rs`).
+fn names(p: &Project, word: &str) -> String {
+    let opts = Opts { sites: true, ..Opts::default() };
+    query::run(p, &Index::load(p).unwrap(), &Target::Symbol(word.into()), opts).unwrap()
+}
+
 #[test]
 fn unknown_names_fall_back_to_a_substring_search() {
     let (_tmp, p) = fixture();
-    let out = q(&p, Target::Symbol("userre".into()));
+    let out = names(&p, "userre");
     let lines: Vec<&str> = out.lines().collect();
     assert!(
         lines[0].starts_with("no symbol named \"userre\"; "),
@@ -364,11 +380,11 @@ fn unknown_names_fall_back_to_a_substring_search() {
         "{out}"
     );
     assert!(
-        out.ends_with("(a name needs '<file>#<name>' when it has a path)\n"),
+        out.ends_with("or: caldec query userre <dir>/ (the source there that mentions it, if short)\n"),
         "{out}"
     );
     // Case-insensitive, and still an error when nothing contains it.
-    assert!(q(&p, Target::Symbol("HELP".into())).contains(" helper  "));
+    assert!(names(&p, "HELP").contains(" helper  "));
     let ix = Index::load(&p).unwrap();
     assert!(query::run(&p, &ix, &Target::Symbol("zzz".into()), Opts::default()).is_err());
 }
@@ -378,14 +394,14 @@ fn name_search_ignores_separators_and_finds_modules() {
     let (_tmp, p) = fixture();
     // `user_repo` and `user repo` are how an agent might spell `UserRepo`.
     for spelling in ["user_repo", "user repo", "USER-REPO"] {
-        let out = q(&p, Target::Symbol(spelling.into()));
+        let out = names(&p, spelling);
         assert!(
             out.contains(" UserRepo  class UserRepo"),
             "{spelling}: {out}"
         );
     }
     // A module name isn't a symbol, but its file is the answer.
-    let out = q(&p, Target::Symbol("service".into()));
+    let out = names(&p, "service");
     assert!(out.contains("files named like it: src/service.ts"), "{out}");
 }
 
@@ -692,4 +708,46 @@ fn file_view_names_repeated_calls() {
     assert!(!out.contains("once ×"), "{out}");
     let out = query::run(&p, &ix, &Target::File("log.ts".into()), Opts::default()).unwrap();
     assert!(!out.contains("repeated calls"), "{out}");
+}
+
+#[test]
+fn code_shows_numbered_source_capped() {
+    let tmp = TempDir::new().unwrap();
+    let d = tmp.path();
+    let p = Project::init(d).unwrap().0;
+    let body: String = (0..100).map(|i| format!("  const v{i} = {i};\n")).collect();
+    write(&d.join("a.ts"), &format!("export function small() {{\n  return 1;\n}}\nexport function big() {{\n{body}}}\n"));
+    index::run(&p).unwrap();
+    let ix = Index::load(&p).unwrap();
+    let code = Opts { code: true, ..Opts::default() };
+    let out = query::run(&p, &ix, &Target::Symbol("small".into()), code).unwrap();
+    assert_eq!(out, "a.ts#small :1-3\nno known users (calls are matched by name; dynamic use isn't seen)\ncode:\n1 export function small() {\n2   return 1;\n3 }\n");
+    let out = query::run(&p, &ix, &Target::Symbol("big".into()), code).unwrap();
+    assert!(out.contains("\n83   const v78 = 78;\n+22 more lines (84-105; --all shows them)\n"), "{out}");
+    let all = Opts { code: true, all: true, ..Opts::default() };
+    let out = query::run(&p, &ix, &Target::Symbol("big".into()), all).unwrap();
+    assert!(out.ends_with("105 }\n"), "{out}");
+}
+
+#[test]
+fn names_can_be_written_as_in_code() {
+    let tmp = TempDir::new().unwrap();
+    let d = tmp.path();
+    let p = Project::init(d).unwrap().0;
+    write(&d.join("src/project.rs"), "pub struct Project;\nimpl Project {\n    pub fn init() {}\n}\n");
+    write(&d.join("src/query.rs"), "pub fn run() {}\n");
+    write(&d.join("src/index/mod.rs"), "pub fn run() {}\n");
+    index::run(&p).unwrap();
+    let ix = Index::load(&p).unwrap();
+    for (name, id) in [
+        ("Project::init", "src/project.rs#Project.init"),
+        ("caldec::project::Project::init()", "src/project.rs#Project.init"),
+        ("src/project.rs#Project::init", "src/project.rs#Project.init"),
+        ("query::run", "src/query.rs#run"),
+        ("crate::index::run", "src/index/mod.rs#run"),
+        ("init()", "src/project.rs#Project.init"),
+    ] {
+        let out = query::run(&p, &ix, &Target::Symbol(name.into()), Opts::default()).unwrap();
+        assert!(out.starts_with(&format!("{id} :")), "{name}: {out}");
+    }
 }

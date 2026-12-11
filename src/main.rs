@@ -37,9 +37,11 @@ enum Command {
     },
     /// Show project context: an overview, a directory, a file, or a symbol
     Query {
-        /// Directory (`src/`), file (`src/a.ts`), or symbol (`UserRepo.find`,
-        /// `src/a.ts#UserRepo.find`). Omit for a project overview.
-        target: Option<String>,
+        /// Directory (`src/`), file (`src/a.ts`), symbol (`UserRepo.find`,
+        /// `src/a.ts#UserRepo.find`), or any word, optionally followed by a
+        /// directory to look in. Omit for a project overview.
+        /// Several targets are answered one after another.
+        target: Vec<String>,
         /// Don't bring the index up to date first
         #[arg(long)]
         no_refresh: bool,
@@ -50,6 +52,9 @@ enum Command {
         /// imports, calls), with the line's text
         #[arg(long)]
         sites: bool,
+        /// For a symbol: also print its source lines, numbered
+        #[arg(long)]
+        code: bool,
         /// Accepted out of grep habit: name searches already ignore case
         #[arg(short = 'i', long = "ignore-case", hide = true)]
         _ignore_case: bool,
@@ -153,6 +158,7 @@ fn run(cli: Cli) -> Result<()> {
             no_refresh,
             all,
             sites,
+            code,
             _ignore_case,
         } => {
             let project = Project::discover(&cwd)?;
@@ -161,12 +167,45 @@ fn run(cli: Cli) -> Result<()> {
                 let r = index::run(&project)?;
                 warn_brief(&r.warnings);
             }
-            let target = query::target(&project, &cwd, target.as_deref())?;
-            let ix = query::Index::load(&project)?;
-            print!(
-                "{}",
-                query::run(&project, &ix, &target, query::Opts { all, sites })?
-            );
+            let mut ix = query::Index::load(&project)?;
+            let opts = query::Opts { all, sites, code };
+            // `caldec query report backend/`: the word, within the directory.
+            // So does running it from there, which agents do all the time.
+            let here = project.locate(&cwd, ".")?.filter(|d| d != ".").unwrap_or_default();
+            let mut target = target;
+            ix.scope = match &target[..] {
+                [word, dir] if !word.contains('/') && cwd.join(dir).is_dir() && !ix.names(word) => {
+                    let dir = project_relative(&project, &cwd, Path::new(dir))?;
+                    target.truncate(1);
+                    dir
+                }
+                _ => here,
+            };
+            let answer = |arg: Option<&str>| -> Result<String> {
+                let target = query::target(&project, &cwd, arg)?;
+                query::run(&project, &ix, &target, opts)
+            };
+            if target.len() <= 1 {
+                print!("{}", answer(target.first().map(String::as_str))?);
+            } else {
+                // Several targets: one answer each, a failed one doesn't stop the rest.
+                let mut failed = 0;
+                for (i, arg) in target.iter().enumerate() {
+                    if i > 0 {
+                        println!();
+                    }
+                    match answer(Some(arg)) {
+                        Ok(out) => print!("{out}"),
+                        Err(e) => {
+                            failed += 1;
+                            println!("{arg}: error: {e:#}");
+                        }
+                    }
+                }
+                if failed == target.len() {
+                    std::process::exit(1);
+                }
+            }
             ix.leak();
         }
         Command::Apply => {

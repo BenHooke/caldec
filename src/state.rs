@@ -4,6 +4,7 @@ use crate::project::Project;
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
+use std::io::ErrorKind;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Internal path (relative to `.caldec/`) of the file state record.
@@ -55,7 +56,16 @@ impl Change {
 /// Record every file in `files` (project-relative paths). A file whose size
 /// and modification time match its record in `previous` keeps that hash
 /// without being read; every other file is hashed.
-pub fn scan(project: &Project, files: &[String], previous: &FileState) -> Result<FileState> {
+///
+/// A file that can't be opened is left out and reported in the second value:
+/// one unreadable file must not stop every command. Entries that aren't
+/// regular files, or are gone by now, are left out silently. (Sandboxes such
+/// as Claude Code's mask files like `.bash_profile` with a device node.)
+pub fn scan(
+    project: &Project,
+    files: &[String],
+    previous: &FileState,
+) -> Result<(FileState, Vec<String>)> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -64,7 +74,7 @@ pub fn scan(project: &Project, files: &[String], previous: &FileState) -> Result
         .map_or(4, |n| n.get())
         .min(16);
     let chunk = files.len().div_ceil(threads).max(1);
-    let parts: Vec<Result<Vec<(String, FileRecord)>>> = std::thread::scope(|scope| {
+    let parts: Vec<Result<Vec<(String, Recorded)>>> = std::thread::scope(|scope| {
         let workers: Vec<_> = files
             .chunks(chunk)
             .map(|part| {
@@ -81,18 +91,37 @@ pub fn scan(project: &Project, files: &[String], previous: &FileState) -> Result
             .collect()
     });
     let mut state = FileState::new();
+    let mut warnings = Vec::new();
     for part in parts {
-        state.extend(part?);
+        for (rel, recorded) in part? {
+            match recorded {
+                Recorded::File(r) => {
+                    state.insert(rel, r);
+                }
+                Recorded::Unreadable => warnings.push(format!("{rel}: not readable, skipped")),
+                Recorded::NotAFile => {}
+            }
+        }
     }
-    Ok(state)
+    Ok((state, warnings))
+}
+
+enum Recorded {
+    File(FileRecord),
+    Unreadable,
+    NotAFile,
 }
 
 /// `rel`'s record: the previous one if its size and modification time still
 /// match, else a fresh hash.
-fn record(project: &Project, rel: &str, previous: &FileState, now: u128) -> Result<FileRecord> {
+fn record(project: &Project, rel: &str, previous: &FileState, now: u128) -> Result<Recorded> {
     let path = project.root().join(rel);
-    let meta = fs::symlink_metadata(&path)
-        .with_context(|| format!("cannot inspect {}", path.display()))?;
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(m) if m.is_file() => m,
+        Ok(_) => return Ok(Recorded::NotAFile),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Recorded::NotAFile),
+        Err(e) => return Err(e).with_context(|| format!("cannot inspect {}", path.display())),
+    };
     let mtime = meta
         .modified()
         .ok()
@@ -109,17 +138,22 @@ fn record(project: &Project, rel: &str, previous: &FileState, now: u128) -> Resu
         && prev.mtime_ns == mtime_ns
         && prev.size == meta.len()
     {
-        return Ok(prev.clone());
+        return Ok(Recorded::File(prev.clone()));
     }
-    let mut f = File::open(&path).with_context(|| format!("cannot open {}", path.display()))?;
+    let mut f = match File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => return Ok(Recorded::Unreadable),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Recorded::NotAFile),
+        Err(e) => return Err(e).with_context(|| format!("cannot open {}", path.display())),
+    };
     let mut hasher = blake3::Hasher::new();
     let size = std::io::copy(&mut f, &mut hasher)
         .with_context(|| format!("cannot read {}", path.display()))?;
-    Ok(FileRecord {
+    Ok(Recorded::File(FileRecord {
         hash: hasher.finalize().to_hex().to_string(),
         size,
         mtime_ns,
-    })
+    }))
 }
 
 /// Load the last saved state. Empty if the project has never been indexed.

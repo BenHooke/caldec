@@ -23,13 +23,13 @@ pub struct Scan {
 pub fn scan(project: &Project) -> Result<Scan> {
     let found = walk(project);
     let previous = state::load(project)?;
-    let current = state::scan(project, &found.files, &previous)?;
+    let (current, unreadable) = state::scan(project, &found.files, &previous)?;
     let changes = state::diff(&previous, &current);
     Ok(Scan {
         current,
         previous,
         changes,
-        warnings: found.warnings,
+        warnings: [found.warnings, unreadable].concat(),
     })
 }
 

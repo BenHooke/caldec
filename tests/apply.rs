@@ -75,3 +75,22 @@ fn edits_other_tracked_files_without_parsing_them() {
     apply::run(&p, "notes.md:1 hello").unwrap();
     assert_eq!(fs::read_to_string(tmp.path().join("notes.md")).unwrap(), "hello\n");
 }
+
+#[test]
+fn rename_of_a_shared_name_leaves_a_variable_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let p = Project::init(d).unwrap().0;
+    fs::create_dir(d.join("src")).unwrap();
+    fs::write(d.join("src/state.rs"), "pub fn scan() -> u8 { 1 }\n").unwrap();
+    fs::write(
+        d.join("src/index.rs"),
+        "use crate::state;\npub fn scan() -> u8 { state::scan() }\npub fn all() -> u8 {\n    let scan = scan();\n    scan + 1\n}\n",
+    )
+    .unwrap();
+    apply::rename(&p, "src/index.rs#scan", "scan_all").unwrap();
+    assert_eq!(
+        fs::read_to_string(d.join("src/index.rs")).unwrap(),
+        "use crate::state;\npub fn scan_all() -> u8 { state::scan() }\npub fn all() -> u8 {\n    let scan = scan_all();\n    scan + 1\n}\n"
+    );
+}

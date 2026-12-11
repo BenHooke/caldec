@@ -235,3 +235,24 @@ fn settled_files_are_not_rehashed() {
     caldec::index::run(&p).unwrap();
     assert_eq!(state::load(&p).unwrap()["a.txt"].hash, "planted");
 }
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_file_is_skipped_with_a_warning() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let d = tmp.path();
+    let p = caldec::project::Project::init(d).unwrap().0;
+    std::fs::write(d.join("a.ts"), "export function a() {}\n").unwrap();
+    std::fs::write(d.join("locked.ts"), "export function b() {}\n").unwrap();
+    std::fs::set_permissions(d.join("locked.ts"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(d.join("locked.ts")).is_ok() {
+        return; // running as root: nothing is unreadable
+    }
+    let r = caldec::index::run(&p).unwrap();
+    assert_eq!(r.files, 1);
+    assert_eq!(r.warnings, ["locked.ts: not readable, skipped"]);
+    // Readable again: picked up like a new file.
+    std::fs::set_permissions(d.join("locked.ts"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(caldec::index::run(&p).unwrap().files, 2);
+}

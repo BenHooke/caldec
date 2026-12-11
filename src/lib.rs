@@ -7,6 +7,8 @@
 
 pub mod agents;
 pub mod apply;
+pub mod flow;
+pub mod gather;
 pub mod graph;
 pub mod index;
 pub mod lang;
@@ -14,4 +16,5 @@ pub mod project;
 pub mod query;
 pub mod state;
 pub mod symbols;
+pub mod types;
 pub mod walk;

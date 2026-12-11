@@ -273,8 +273,18 @@ pub fn rename(project: &Project, query: &str, new: &str) -> Result<String> {
         let mut out = String::with_capacity(source.len());
         let mut changed = 0;
         for (i, raw) in source.split_inclusive('\n').enumerate() {
-            if lines.contains_key(&(i + 1)) && text.get(i).is_some() {
-                let new_line = replace_word(raw, old, new);
+            if let Some(what) = lines.get(&(i + 1))
+                && text.get(i).is_some()
+            {
+                // With a shared name the other lines stay as they are, so in
+                // `let scan = scan(p)` the variable must keep its name too.
+                // Likewise in `fn scan() { state::scan() }`.
+                let which = match *what {
+                    "call" if !sites.unique => Which::Called,
+                    "def" if !sites.unique => Which::First,
+                    _ => Which::All,
+                };
+                let new_line = replace_word(raw, old, new, which);
                 if new_line != raw {
                     changed += 1;
                 }
@@ -324,23 +334,46 @@ pub fn rename(project: &Project, query: &str, new: &str) -> Result<String> {
     Ok(msg)
 }
 
-/// `line` with every whole-word `old` replaced by `new`.
-fn replace_word(line: &str, old: &str, new: &str) -> String {
+/// Which uses of a name on a line to rename.
+#[derive(Clone, Copy, PartialEq)]
+enum Which {
+    All,
+    /// The definition's own name.
+    First,
+    /// Those being called, if any is, else all: a call can continue on the
+    /// next line, where the name alone doesn't show it.
+    Called,
+}
+
+/// `line` with whole-word `old` replaced by `new`.
+fn replace_word(line: &str, old: &str, new: &str, which: Which) -> String {
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    let mut out = String::with_capacity(line.len());
-    let mut rest = line;
-    while let Some(i) = rest.find(old) {
-        let before = rest[..i].chars().next_back();
-        let after = rest[i + old.len()..].chars().next();
-        out.push_str(&rest[..i]);
-        if before.is_some_and(is_word) || after.is_some_and(is_word) {
-            out.push_str(old);
-        } else {
-            out.push_str(new);
-        }
-        rest = &rest[i + old.len()..];
+    let mut words: Vec<usize> = line
+        .match_indices(old)
+        .map(|(i, _)| i)
+        .filter(|&i| {
+            !line[..i].ends_with(is_word) && !line[i + old.len()..].starts_with(is_word)
+        })
+        .collect();
+    let called = |&i: &usize| {
+        let after = &line[i + old.len()..];
+        line[..i].ends_with(['<', '@'])
+            || after.trim_start().starts_with('(')
+            || ["<", "::<", "?.(", "!(", "`"].iter().any(|c| after.starts_with(c))
+    };
+    match which {
+        Which::First => words.truncate(1),
+        Which::Called if words.iter().any(called) => words.retain(called),
+        _ => {}
     }
-    out.push_str(rest);
+    let mut out = String::with_capacity(line.len());
+    let mut from = 0;
+    for i in words {
+        out.push_str(&line[from..i]);
+        out.push_str(new);
+        from = i + old.len();
+    }
+    out.push_str(&line[from..]);
     out
 }
 
@@ -381,7 +414,17 @@ mod tests {
 
     #[test]
     fn whole_words_only() {
-        assert_eq!(replace_word("go(); gone; x.go; _go", "go", "run"), "run(); gone; x.run; _go");
+        assert_eq!(replace_word("go(); gone; x.go; _go", "go", "run", Which::All), "run(); gone; x.run; _go");
+    }
+
+    #[test]
+    fn calls_only_leaves_a_variable_of_the_same_name() {
+        let r = |line| replace_word(line, "go", "run", Which::Called);
+        assert_eq!(r("let go = m::go(go.x)?;"), "let go = m::run(go.x)?;");
+        assert_eq!(r("let go = go::<u8>();"), "let go = run::<u8>();");
+        assert_eq!(r("const go = api.go?.(1);"), "const go = api.run?.(1);");
+        // The call continues on the next line: nothing here looks called.
+        assert_eq!(r("  x.go"), "  x.run");
     }
 
     #[test]

@@ -123,7 +123,7 @@ same `.sym` file but are shown resolved by `caldec graph`.
 
 A supported file with no symbols prints nothing and exits `0`.
 
-### `caldec query [<target>] [--all] [--sites] [--no-refresh]`
+### `caldec query [<target>] [--all] [--sites] [--code] [--no-refresh]`
 
 The agent-facing view of the index. Four levels, chosen by the argument:
 
@@ -248,6 +248,59 @@ calls (1): UserRepo.load:3
 | `imported, not called, by (N):` | files that import it but don't call it |
 | `no known users ...` | nothing references or calls it |
 
+**Several targets.** `caldec query A B src/c.ts` answers each in turn,
+with a blank line between answers. A target that fails prints
+`<target>: error: <message>` in its place; the exit code is 1 only if all
+fail.
+
+**`--code`: the source.** For a symbol, the usual answer without its
+signature line, then `code:` and its source lines, each as `<n> <text>`. At
+most 80 lines; then `+N more lines (a-b; --all shows them)`. It's opt-in
+because always showing short bodies cost more than it saved (`cal_lang.md`
+§6.3). Asked for, it replaces a query followed by a separate read of the
+range.
+
+**A word that names no symbol** (`report`, a route, an enum variant): the
+source that mentions it, if all of it fits in 6,000 bytes. With `--code`, up to
+7,000 bytes of it however much there is. Run in a subdirectory, or with a
+directory after the word (`caldec query invoice src/billing/`), it looks there
+first. A field's name, and a name whose only symbols are outside that
+directory, are answered the same way, after `"expires_at" is <symbols>; `.
+
+```
+the source in backend/ that mentions "report", complete, 150 lines, exact: edit from it, no need to read these files (imports left out)
+== backend/app/models.py
+@ 183-203
+class PostReport(Base):
+    ...
+== backend/app/routers/admin.py
+@ 116-139
+@router.get("/reports", response_model=list[ReportRead])
+    ...
+--
+not shown (over the size limit; add a directory to narrow it): backend/app/importer.py run:88
+tests with matching lines: backend/tests/test_reports.py (3)
+other files with matching lines: README.md (2)
+```
+
+- `== <file>`, then `@ <from>-<to>` before each run of lines, exactly as
+  written.
+- Files with a type named after the word come first, then those with another
+  definition named after it. `complete` is
+  missing from the first line when some source was left out.
+- Any case, any part of a line. A definition named after the word is shown
+  whole up to 60 lines, one that only mentions it up to 25. A longer one is cut
+  to the line that names it, two lines around each mention, and the block a
+  mention opens.
+- Matching lines outside definitions are shown alone. Imports, and comments
+  and docstrings outside definitions, aren't.
+- `not shown` appears only with `--code`. Tests and files Caldec doesn't index
+  are listed with their number of matching lines.
+
+When the source doesn't fit, up to 4 symbols whose names contain the word are
+described in full, if that takes at most 2,500 bytes; else their names are
+listed (below). The same goes for a name that several symbols share.
+
 **`--sites`: the edit map.** For a symbol, every line a change to it has to
 touch, with the line's text, grouped by file: its definition (`def`, the line
 that names it), the imports of it (`import`) and every call (`call`, not just
@@ -275,7 +328,9 @@ batch picked it up here, and in AGENTS.md it made smaller models do more work.
 
 Lookup: `file#name` is exact; otherwise symbols whose full name matches
 (`UserRepo`, `UserRepo.find`); otherwise members whose own name matches
-(`find`). More than one match lists the candidates:
+(`find`). Names can be written as in code: `find()`, and in Rust
+`Project::init` or `query::run` (`run` in the module `query`). More than one
+match lists the candidates:
 
 ```
 2 symbols match "findOne" (most used first):

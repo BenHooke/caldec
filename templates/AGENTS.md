@@ -1,35 +1,25 @@
-## Caldec: use it first
+## Caldec: start with `caldec query`
 
-This project has a Caldec index of its TypeScript, Rust and Python code. **For
-questions about code structure (where something is defined, how it works, what
-calls what, what a change affects), your first step is `caldec query`, not
-Grep, Glob, or reading files.** It returns the structure, with exact line ranges, in a
-fraction of the tokens. `caldec query` only writes its own cache in
-`.caldec/`, so it's fine to use in read-only tasks.
+This project has a Caldec index of its TypeScript, Rust and Python code. One
+query replaces a grep and the file reads that follow it.
 
 ```
+caldec query <word> [<dir>/]    # any name or topic word: its definition and users,
+                                # or the source that mentions it
+caldec query <file> | <dir>/    # contents, imports, users, line ranges
 caldec query                    # orient: dirs, most-used symbols, packages
-caldec query <dir>/ | <file>    # contents, imports, users, symbols + line ranges
-caldec query <Name>             # definition, callers, callees
-caldec query --sites <Name>     # before editing it: every line to change, with its text
-caldec rename <Name> <NewName>  # rename it everywhere it's defined, imported and used
+caldec query --sites <Name>     # every line a change to it touches
+caldec rename <Name> <NewName>  # rename it everywhere, in one call
 ```
 
-- Unsure of the exact name? Query a fragment (`caldec query createOne`). It
-  lists matching symbols, most used first.
-- To trace a flow, query the entry symbol and follow its `calls` and `callers`.
-- Then read only the line ranges it gives you.
-- To rename, use `caldec rename` (one call; other symbols with the same
-  name are left alone). To change a signature, edit from `--sites` instead
-  of grepping and reading files.
-- Caldec indexes declarations, not text. Go straight to Grep for config
-  values, env vars, string literals, comments, docs, and files in other
-  languages.
-- If you answer without Caldec, add one line to your answer saying why:
-  `caldec: skipped (<reason>)`.
-- Notation: `12-30` lines, `→` calls, `←N` used in N files. A bare `Name` is
-  in this file or unique in the project (query it as is), and `path#Name` is
-  used when the name is ambiguous. Paths work from any directory. Never edit
-  `.caldec/`.
+- **Start with it** to find code, trace a flow, or add or change a feature.
+  Skip it when the task names the exact file and spot: just edit.
+- Answers are short and complete: don't pipe them to `head`. Source in them is
+  exact: edit from it, don't read those files again.
+  Otherwise read only the line ranges it gives. `--code` adds a symbol's source.
+- Several at once: `caldec query A B src/c.ts`. To trace a flow, follow `calls`.
+- Grep for config, comments and docs: it answers from code.
+- `12-30` lines, `→` calls, `←N` used in N files; `path#Name` when a name is
+  ambiguous. Never edit `.caldec/`.
 
-Full reference: `.claude/skills/caldec/SKILL.md`.
+More: `.claude/skills/caldec/SKILL.md`.

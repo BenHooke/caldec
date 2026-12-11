@@ -319,3 +319,18 @@ fn index_dir_is_hidden_from_git_and_search_tools() {
         assert!(text.lines().any(|l| l == "*"), "{name}: {text}");
     }
 }
+
+#[test]
+fn query_answers_several_targets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    caldec(d, &["init", "--no-agent-files"]);
+    fs::write(d.join("a.ts"), "export function one() {}\nexport function two() {}\n").unwrap();
+    let (ok, out, _) = caldec(d, &["query", "one", "two", "nope_zzz"]);
+    assert!(ok, "{out}");
+    assert!(out.starts_with("a.ts#one :1\n"), "{out}");
+    assert!(out.contains("\n\na.ts#two :2\n"), "{out}");
+    assert!(out.contains("nope_zzz: error: "), "{out}");
+    let (ok, _, _) = caldec(d, &["query", "nope_zzz", "nope_yyy"]);
+    assert!(!ok);
+}

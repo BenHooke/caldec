@@ -2,10 +2,8 @@
 /target
 **/*.rs.bk
 
-# Internal notes (output_formats.md is the public reference)
-/checklist.md
-/how_to_test.md
-/plan.md
+# Internal notes
+/internal_files/
 
 # Benchmarks stay internal
 /benchmarks/

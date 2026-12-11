@@ -41,6 +41,8 @@ pub struct Opts {
     /// For a symbol: the edit map (every definition, import and call line,
     /// with its text) instead of the summary.
     pub sites: bool,
+    /// For a symbol: also its source lines, numbered (`--code`).
+    pub code: bool,
 }
 /// Entries in the overview's "most used" and "packages" lists.
 const TOP_MAX: usize = 10;
@@ -50,7 +52,7 @@ const NAMES_MAX: usize = 8;
 /// Everything a query reads: tracked files, every code file's facts, and the graph.
 pub struct Index {
     files: FileState,
-    facts: BTreeMap<String, Parsed>,
+    pub(crate) facts: BTreeMap<String, Parsed>,
     edges: Vec<Edge>,
     /// node id → indexes into `edges`
     incoming: HashMap<String, Vec<usize>>,
@@ -59,9 +61,18 @@ pub struct Index {
     name_count: HashMap<String, usize>,
     /// class id → ids of the classes that directly extend it; built on first use.
     subclasses: OnceCell<HashMap<String, Vec<String>>>,
+    /// The project-relative directory to look in first for a word that names
+    /// no symbol; empty for the whole project.
+    pub scope: String,
 }
 
 impl Index {
+    /// True if `query` is a symbol's name, so it isn't looked up as a word.
+    pub fn names(&self, query: &str) -> bool {
+        let found = find_symbols(self, query);
+        !found.is_empty() && !only_fields(&found)
+    }
+
     pub fn load(project: &Project) -> Result<Index> {
         let files = state::load(project)?;
         // The graph and its lookup maps load on their own thread while the
@@ -101,7 +112,13 @@ impl Index {
             outgoing,
             name_count,
             subclasses: OnceCell::new(),
+            scope: String::new(),
         })
+    }
+
+    /// Every tracked file, code or not.
+    pub(crate) fn tracked(&self) -> impl Iterator<Item = &str> {
+        self.files.keys().map(String::as_str)
     }
 
     /// Leak the index instead of freeing it: a query exits right after, and
@@ -110,7 +127,7 @@ impl Index {
         std::mem::forget(self);
     }
 
-    fn edges_into(&self, node: &str) -> impl Iterator<Item = &Edge> {
+    pub(crate) fn edges_into(&self, node: &str) -> impl Iterator<Item = &Edge> {
         self.incoming
             .get(node)
             .into_iter()
@@ -118,7 +135,7 @@ impl Index {
             .map(|&i| &self.edges[i])
     }
 
-    fn edges_from(&self, node: &str) -> impl Iterator<Item = &Edge> {
+    pub(crate) fn edges_from(&self, node: &str) -> impl Iterator<Item = &Edge> {
         self.outgoing
             .get(node)
             .into_iter()
@@ -126,7 +143,7 @@ impl Index {
             .map(|&i| &self.edges[i])
     }
 
-    fn owner<'a>(&'a self, node: &str) -> Option<&'a str> {
+    pub(crate) fn owner<'a>(&'a self, node: &str) -> Option<&'a str> {
         graph::owner(node, &self.files)
     }
 
@@ -207,7 +224,7 @@ impl Index {
     }
 
     /// Definitions of `method_id`'s member in classes below its class.
-    fn overrides(&self, method_id: &str) -> Vec<(&str, &Symbol)> {
+    pub(crate) fn overrides(&self, method_id: &str) -> Vec<(&str, &Symbol)> {
         let Some((file, name)) = method_id.split_once('#') else {
             return Vec::new();
         };
@@ -235,10 +252,26 @@ impl Index {
             .collect()
     }
 
+    /// The symbol a graph id (`file#name`) names.
+    pub fn symbol(&self, id: &str) -> Option<(&str, &Symbol)> {
+        let file = self.owner(id)?;
+        let name = id.get(file.len() + 1..)?;
+        let mut named = self.facts.get(file)?.symbols.iter().filter(|s| s.name == name);
+        // A field and a method can share a name (`root` and `root()`): a call
+        // means the method.
+        let first = named.next()?;
+        let s = if first.kind == Kind::Field {
+            named.find(|s| s.kind != Kind::Field).unwrap_or(first)
+        } else {
+            first
+        };
+        Some((file, s))
+    }
+
     /// How to print symbol `id` in a view of `file`: the bare name when it's
     /// in `file` or no other file defines that name (so `caldec query <name>`
     /// finds exactly it), else the full `path#name`. File ids stay paths.
-    fn label<'a>(&self, id: &'a str, file: &str) -> &'a str {
+    pub(crate) fn label<'a>(&self, id: &'a str, file: &str) -> &'a str {
         if let Some(name) = id.strip_prefix(file).and_then(|r| r.strip_prefix('#')) {
             return name;
         }
@@ -871,7 +904,7 @@ fn matching_paren(s: &str) -> Option<usize> {
 }
 
 /// `sig` cut to at most `max` characters, marked with `...` when cut.
-fn cut(sig: &str, max: usize) -> String {
+pub(crate) fn cut(sig: &str, max: usize) -> String {
     match sig.char_indices().nth(max) {
         Some((i, _)) => format!("{}...", &sig[..i]),
         None => sig.to_string(),
@@ -882,6 +915,16 @@ fn cut(sig: &str, max: usize) -> String {
 
 pub fn symbol(project: &Project, ix: &Index, query: &str, opts: Opts) -> Result<String> {
     let matches = find_symbols(ix, query);
+    // Uses of a field aren't in the index, and a match elsewhere isn't what
+    // someone working in `backend/` is after: the source says more.
+    let elsewhere = !ix.scope.is_empty() && !matches.iter().any(|(f, _)| f.starts_with(&ix.scope));
+    if !matches.is_empty()
+        && (elsewhere || only_fields(&matches))
+        && let Some(out) = topic(project, ix, query, opts, !elsewhere)
+    {
+        let ids: Vec<String> = matches.iter().map(|(f, s)| graph::symbol_id(f, &s.name)).collect();
+        return Ok(format!("{query:?} is {}; {out}", capped(&ids)));
+    }
     match matches[..] {
         [] => {
             if let Some(out) = inherited(project, ix, query, opts) {
@@ -889,7 +932,10 @@ pub fn symbol(project: &Project, ix: &Index, query: &str, opts: Opts) -> Result<
             }
             match by_path_suffix(project, ix, query, opts)? {
                 Some(out) => Ok(out),
-                None => search_symbols(ix, query, opts),
+                None => match topic(project, ix, query, opts, true) {
+            Some(out) => Ok(out),
+            None => search_symbols(ix, query, opts),
+        },
             }
         }
         [(file, s)] => Ok(symbol_detail(project, ix, file, s, opts, None)),
@@ -903,6 +949,10 @@ pub fn symbol(project: &Project, ix: &Index, query: &str, opts: Opts) -> Result<
                 .map(|(f, s)| (ix.used_in(&graph::symbol_id(f, &s.name), f).len(), *f, *s))
                 .collect();
             ranked.sort_by_key(|(used, f, s)| (std::cmp::Reverse(*used), *f, s.lines.0));
+            let found: Vec<(&str, &Symbol)> = ranked.iter().map(|(_, f, s)| (*f, *s)).collect();
+            if let Some(all) = details(project, ix, &found, opts) {
+                return Ok(out + &all);
+            }
             for (used, file, s) in ranked.iter().take(LIST_MAX) {
                 let sig = cut(&tidy(&s.signature), LIST_SIG_MAX);
                 let _ = writeln!(out, " {}#{}  {sig}{}", file, s.name, used_suffix(*used));
@@ -953,9 +1003,115 @@ fn inherited(project: &Project, ix: &Index, query: &str, opts: Opts) -> Option<S
     Some(out)
 }
 
-/// No exact match: symbols whose name contains `query`, ignoring case and
-/// the `_`, `-` and space separators (`RateLimit` and `api key` find
-/// `rate_limit` and `ApiKey`). Ranked so the likeliest entry points come
+/// A topic's source is the answer to a word that names no symbol, if all of
+/// it fits in this many bytes.
+const TOPIC_MAX: usize = 6000;
+/// For a field used in more source than that, this much is shown.
+const FIELD_MAX: usize = 2500;
+/// Symbols matching a name are described in full, not listed, if all of them
+/// fit in this many bytes.
+const DETAILS_MAX: usize = 2500;
+
+/// For a word that isn't a symbol's name (`report`, a route, an enum variant,
+/// `next:`): the answer an agent would otherwise get in two or three more
+/// steps, when it's small. `None` means the names that contain it are the
+/// better answer: the topic is large.
+///
+/// `widen`: look in the whole project when nothing in the scope mentions it.
+fn topic(project: &Project, ix: &Index, query: &str, opts: Opts, widen: bool) -> Option<String> {
+    if opts.sites || query.contains(['/', '#']) || query.trim().len() < 3 {
+        return None;
+    }
+    let needle = squash(query);
+    let in_code = |f: &str| !crate::gather::is_test(f);
+    let named: Vec<(&str, &Symbol)> = ix
+        .facts
+        .iter()
+        .filter(|(f, _)| in_code(f))
+        .flat_map(|(f, p)| p.symbols.iter().map(move |s| (f.as_str(), s)))
+        .filter(|(_, s)| !needle.is_empty() && squash(&s.name).contains(&needle))
+        .collect();
+    let gather = |dir: &str, budget| crate::gather::run(project, ix, query, dir, budget);
+    // First, as the end is often cut off: is this all, and can it be edited from?
+    let answer = |dir: &str, g: crate::gather::Gathered| {
+        let place = if dir.is_empty() { String::new() } else { format!(" in {dir}/") };
+        let all = if g.complete { "complete, " } else { "" };
+        let lines = g.text.lines().count();
+        format!(
+            "the source{place} that mentions {query:?}, {all}{lines} lines, exact: edit from it, no need to read these files (imports left out)\n{}",
+            g.text
+        )
+    };
+    if opts.code {
+        // Asked for source: whatever fits, the closest first.
+        let dir = ix.scope.as_str();
+        return gather(dir, crate::gather::BUDGET).map(|g| answer(dir, g));
+    }
+    // Reading every file is only worth it if the answer can be small: on a
+    // large project the definitions alone often say it can't.
+    let lines: usize = named
+        .iter()
+        .filter(|(f, _)| f.starts_with(ix.scope.as_str()))
+        .filter(|(_, s)| matches!(s.kind, Kind::Function | Kind::Method | Kind::Class))
+        .map(|(_, s)| s.lines.1 + 1 - s.lines.0)
+        .sum();
+    if lines * 30 <= TOPIC_MAX {
+        let mut dirs = vec![ix.scope.as_str()];
+        if widen && !ix.scope.is_empty() {
+            dirs.push("");
+        }
+        for dir in dirs {
+            if let Some(g) = gather(dir, TOPIC_MAX) {
+                if g.complete && g.text.contains("== ") {
+                    return Some(answer(dir, g));
+                }
+                break;
+            }
+        }
+    }
+    let exact = find_symbols(ix, query);
+    if !exact.is_empty() {
+        // A field: some of the source, and where the rest is, beats "no known
+        // users". Any other name has an answer of its own.
+        return (widen && only_fields(&exact))
+            .then(|| gather(&ix.scope, FIELD_MAX))?
+            .map(|g| answer(&ix.scope, g));
+    }
+    // Files named like it are part of the list, and often the answer.
+    if ix.facts.keys().any(|f| in_code(f) && squash(f.rsplit('/').next().unwrap_or(f)).contains(&needle)) {
+        return None;
+    }
+    // A class's answer lists its members.
+    let top: Vec<(&str, &Symbol)> = named
+        .iter()
+        .filter(|(f, s)| {
+            !named.iter().any(|(g, o)| {
+                f == g && s.name.strip_prefix(o.name.as_str()).is_some_and(|r| r.starts_with('.'))
+            })
+        })
+        .copied()
+        .collect();
+    let header = format!("no symbol is named {query:?}; {} contain it:\n", top.len());
+    details(project, ix, &top, opts).map(|d| header + &d)
+}
+
+fn only_fields(found: &[(&str, &Symbol)]) -> bool {
+    found.iter().all(|(_, s)| s.kind == Kind::Field)
+}
+
+/// The full answer for each of a few symbols, if that's short.
+fn details(project: &Project, ix: &Index, found: &[(&str, &Symbol)], opts: Opts) -> Option<String> {
+    if found.is_empty() || found.len() > 4 {
+        return None;
+    }
+    let all: Vec<String> = found
+        .iter()
+        .map(|(f, s)| symbol_detail(project, ix, f, s, opts, None))
+        .collect();
+    let out = all.join("\n");
+    (out.len() <= DETAILS_MAX).then_some(out)
+}
+
 /// first: most used, then exported, then top-level, then shorter names, then
 /// path. Files named like `query` follow (`rate_limit` is a module, not a
 /// symbol). When nothing contains it, two fallbacks before an error:
@@ -1084,6 +1240,9 @@ fn search_symbols(ix: &Index, query: &str, opts: Opts) -> Result<String> {
     out.push_str(
         "next: caldec query <name> | <file> (a name needs '<file>#<name>' when it has a path)\n",
     );
+    if !query.contains(['/', '#', '.']) {
+        let _ = writeln!(out, "or: caldec query {query} <dir>/ (the source there that mentions it, if short)");
+    }
     Ok(out)
 }
 
@@ -1209,7 +1368,45 @@ fn by_path_suffix(
 
 /// `file#name` exactly; else symbols whose full name is `query`; else members
 /// whose own name is `query` (`find` matches `UserRepo.find`).
+///
+/// A name may also be written as in code: `find()`, and in Rust `Project::init`
+/// or `query::run` (a function in the module `query`).
 fn find_symbols<'a>(ix: &'a Index, query: &str) -> Vec<(&'a str, &'a Symbol)> {
+    let query = query.trim_end_matches("()");
+    let (file, name) = match query.rsplit_once('#') {
+        Some((f, n)) => (Some(f), n),
+        None => (None, query),
+    };
+    if !name.contains("::") {
+        return find_named(ix, query);
+    }
+    let parts: Vec<&str> = name.split("::").filter(|p| !p.is_empty()).collect();
+    let Some((&last, before)) = parts.split_last() else {
+        return Vec::new();
+    };
+    let Some(&owner) = before.last() else {
+        return find_named(ix, last);
+    };
+    let here = |f: &str| file.is_none_or(|file| f == file);
+    let mut found = find_named(ix, &format!("{owner}.{last}"));
+    if found.is_empty() {
+        found = find_named(ix, last)
+            .into_iter()
+            .filter(|(f, s)| s.name == last && (owner == "crate" || is_module(f, owner)))
+            .collect();
+    }
+    found.retain(|(f, _)| here(f));
+    found
+}
+
+/// True if `file` is the module `name`: `src/query.rs`, `src/query/mod.rs`.
+fn is_module(file: &str, name: &str) -> bool {
+    let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+    let stem = stem.strip_suffix("/mod").unwrap_or(stem);
+    stem.rsplit('/').next() == Some(name)
+}
+
+fn find_named<'a>(ix: &'a Index, query: &str) -> Vec<(&'a str, &'a Symbol)> {
     let all = || {
         ix.facts
             .iter()
@@ -1276,8 +1473,11 @@ fn symbol_detail(
         format!("{}-{}", s.lines.0, s.lines.1)
     };
     let _ = writeln!(out, "{id} :{lines}");
-    let export = export_word(s, file);
-    let _ = writeln!(out, "{export}{}", tidy(&s.signature));
+    if !opts.code {
+        // With `--code`, the code below starts with it.
+        let export = export_word(s, file);
+        let _ = writeln!(out, "{export}{}", tidy(&s.signature));
+    }
 
     // Members of a class or interface.
     let member_prefix = format!("{}.", s.name);
@@ -1351,6 +1551,35 @@ fn symbol_detail(
     if imported_by.is_empty() && callers.is_empty() {
         out.push_str("no known users (calls are matched by name; dynamic use isn't seen)\n");
     }
+    if opts.code {
+        out.push_str(&code_lines(project, file, s, opts));
+    }
+    out
+}
+
+/// `--code` shows at most this many source lines (`--all` for every one).
+const CODE_MAX_LINES: usize = 80;
+
+/// `code:` and the symbol's source lines, each as `<n> <text>`.
+fn code_lines(project: &Project, file: &str, s: &Symbol, opts: Opts) -> String {
+    let Some(text) = read_lines(project, file) else {
+        return String::new();
+    };
+    let (start, end) = (s.lines.0, s.lines.1.min(text.len()));
+    let last = if opts.all { end } else { end.min(start + CODE_MAX_LINES - 1) };
+    let mut out = String::from("code:\n");
+    for n in start..=last {
+        let _ = writeln!(out, "{n} {}", text[n - 1]);
+    }
+    if last < end {
+        let _ = writeln!(
+            out,
+            "+{} more lines ({}-{}; --all shows them)",
+            end - last,
+            last + 1,
+            end
+        );
+    }
     out
 }
 
@@ -1360,7 +1589,7 @@ const SITES_MAX: usize = 120;
 const SITE_TEXT_MAX: usize = 160;
 
 /// The first line of a call edge's detail (every call line, comma-separated).
-fn first_line(detail: &str) -> &str {
+pub(crate) fn first_line(detail: &str) -> &str {
     detail.split(',').next().unwrap_or("")
 }
 

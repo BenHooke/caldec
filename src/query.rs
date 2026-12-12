@@ -1815,6 +1815,120 @@ fn has_word(line: &str, name: &str) -> bool {
     })
 }
 
+/// Markup that templates fields (`{{ check.desc }}`), not indexed as code.
+const TEMPLATE_EXTS: [&str; 8] = ["html", "htm", "jinja", "jinja2", "j2", "hbs", "vue", "svelte"];
+
+/// True if `line` uses the field `name` as data: `.name`, `"name"` or
+/// `'name'`, `name=` (not `==`) or `name:` (not `::`). A bare `name = ...` is
+/// left out: that's a local variable far more often than the field.
+/// In markup (`template`) only `x.name` and `name="name"` count, so CSS classes
+/// and plain words don't.
+fn uses_field(line: &str, name: &str, template: bool) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    line.match_indices(name).any(|(i, _)| {
+        let before = line[..i].chars().next_back();
+        let after_text = &line[i + name.len()..];
+        let after = after_text.chars().next();
+        if before.is_some_and(word) || after.is_some_and(word) {
+            return false;
+        }
+        if template {
+            let attr = line[..i].ends_with("name=\"") || line[..i].ends_with("name='");
+            return before == Some('.') && line[..i - 1].chars().next_back().is_some_and(word)
+                || attr && matches!(after, Some('"' | '\''));
+        }
+        match (before, after) {
+            (Some('.'), _) => true,
+            (Some(q @ ('"' | '\'')), Some(a)) => q == a,
+            (_, Some('=')) => !after_text.starts_with("=="),
+            (_, Some(':')) => !after_text.starts_with("::"),
+            _ => false,
+        }
+    })
+}
+
+/// Methods shown for a class that declares a field of the same name.
+const SIBLING_METHODS_MAX: usize = 8;
+
+/// When line `n` of `file` declares a field `short` in another class (`Spec.desc`
+/// for `Check.desc`), that class's methods: a field added next to it may need
+/// what they do (validation, conversion) even when the field listed doesn't.
+fn sibling_class_methods(ix: &Index, file: &str, n: usize, short: &str, field: &str) -> Option<String> {
+    let parsed = ix.facts.get(file)?;
+    let decl = parsed.symbols.iter().find(|m| {
+        m.kind == Kind::Field && m.lines.0 <= n && n <= m.lines.1 && m.name.rsplit('.').next() == Some(short) && m.name != field
+    })?;
+    let (owner, _) = decl.name.rsplit_once('.')?;
+    let class = parsed.symbols.iter().find(|c| c.name == owner)?;
+    let prefix = format!("{owner}.");
+    let methods: Vec<String> = parsed
+        .symbols
+        .iter()
+        .filter(|m| matches!(m.kind, Kind::Method | Kind::Function) && m.name.strip_prefix(&prefix).is_some_and(|r| !r.contains('.')))
+        .map(|m| format!("{} :{}", &m.name[prefix.len()..], m.lines.0))
+        .collect();
+    if methods.is_empty() {
+        return None;
+    }
+    let shown: Vec<&str> = methods.iter().take(SIBLING_METHODS_MAX).map(String::as_str).collect();
+    Some(format!(
+        "   in {owner} :{}-{}, which also has {}{}\n",
+        class.lines.0,
+        class.lines.1,
+        shown.join(", "),
+        more(methods.len(), SIBLING_METHODS_MAX)
+    ))
+}
+
+/// For a field (`Check.desc`), the lines that read or write it, in the code and
+/// templates that name its owner (`Check`, or a `check` variable).
+/// Migrations are skipped, tests only counted. These are the lines a field
+/// added next to it is likely to need, which calls and imports don't show.
+/// Returns the uses outside tests, and the number in tests.
+fn field_uses<'a>(project: &Project, ix: &'a Index, file: &'a str, s: &Symbol) -> (BTreeMap<&'a str, BTreeMap<usize, &'static str>>, usize) {
+    let mut uses: BTreeMap<&str, BTreeMap<usize, &'static str>> = BTreeMap::new();
+    let mut in_tests = 0;
+    let Some((owner, short)) = s.name.rsplit_once('.') else {
+        return (uses, 0);
+    };
+    if s.kind != Kind::Field {
+        return (uses, 0);
+    }
+    let owner = owner.rsplit('.').next().unwrap_or(owner);
+    let mut variable = owner.to_string();
+    if let Some(first) = variable.get(..1) {
+        variable.replace_range(..1, &first.to_lowercase());
+    }
+    for path in ix.files.keys() {
+        let path = path.as_str();
+        if path.split('/').any(|d| d == "migrations") {
+            continue;
+        }
+        let ext = path.rsplit_once('.').map_or("", |(_, e)| e);
+        let template = TEMPLATE_EXTS.contains(&ext) && !ix.facts.contains_key(path);
+        if !template && !ix.facts.contains_key(path) {
+            continue;
+        }
+        let Some(lines) = read_lines(project, path) else {
+            continue;
+        };
+        if path != file && !lines.iter().any(|l| has_word(l, owner) || has_word(l, &variable)) {
+            continue;
+        }
+        let test = crate::gather::is_test(path);
+        for (i, l) in lines.iter().enumerate() {
+            if uses_field(l, short, template) {
+                if test {
+                    in_tests += 1;
+                } else {
+                    uses.entry(path).or_default().insert(i + 1, "use");
+                }
+            }
+        }
+    }
+    (uses, in_tests)
+}
+
 /// `--sites`: every place a change to the symbol has to touch, with the text
 /// of each line, grouped by file: its definition, the imports of it, every
 /// call. When its name is unique in the project, other lines that mention
@@ -1896,6 +2010,27 @@ fn edit_map(project: &Project, ix: &Index, file: &str, s: &Symbol, opts: Opts) -
         unique,
         short,
     } = collect_sites(project, ix, file, s);
+    let (mut sites, mut texts) = (sites, texts);
+    let (uses, uses_in_tests) = field_uses(project, ix, file, s);
+    let field = s.kind == Kind::Field && s.name.contains('.');
+    if field {
+        // Plain mentions are noise next to the uses below.
+        for lines in sites.values_mut() {
+            lines.retain(|_, what| *what != "text");
+        }
+        sites.retain(|_, lines| !lines.is_empty());
+    }
+    for (f, lines) in uses {
+        let entry = sites.entry(f).or_default();
+        for (n, what) in lines {
+            entry.entry(n).or_insert(what);
+        }
+        if !texts.contains_key(f)
+            && let Some(t) = read_lines(project, f)
+        {
+            texts.insert(f, t);
+        }
+    }
     let total: usize = sites.values().map(|m| m.len()).sum();
     let mut out = String::new();
     let span = if s.lines.0 == s.lines.1 {
@@ -1917,10 +2052,25 @@ fn edit_map(project: &Project, ix: &Index, file: &str, s: &Symbol, opts: Opts) -
                 .map_or(String::new(), |l| cut(l.trim(), SITE_TEXT_MAX));
             let _ = writeln!(out, " {n} {what}  {text}");
             shown += 1;
+            if field && *what == "use"
+                && let Some(context) = sibling_class_methods(ix, f, *n, short, &s.name)
+            {
+                out.push_str(&context);
+            }
         }
     }
     out.push_str(&more_line(total, shown));
-    if unique {
+    if field {
+        let tests = if uses_in_tests > 0 {
+            format!("; {uses_in_tests} more in tests aren't listed")
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            out,
+            "use: lines that read or write `.{short}`, `\"{short}\"`, `{short}=` or `{short}:` in code and templates that name its class (migrations skipped{tests})"
+        );
+    } else if unique {
         out.push_str("text: other lines in these files that mention the name\n");
     } else {
         let _ = writeln!(

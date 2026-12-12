@@ -18,6 +18,7 @@ caldec rename <Name> <NewName>  # rename it everywhere, in one call
   exact: edit from it, don't read those files again.
   Otherwise read only the line ranges it gives. `--code` adds a symbol's source.
 - Several at once: `caldec query A B src/c.ts`. To trace a flow, follow `calls`.
+- To add a field like an existing one, `--sites Class.field` lists every line using that field.
 - Grep for config, comments and docs: it answers from code.
 - `12-30` lines, `→` calls, `←N` used in N files; `path#Name` when a name is
   ambiguous. Never edit `.caldec/`.

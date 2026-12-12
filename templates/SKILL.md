@@ -41,6 +41,7 @@ in `.caldec/`, so it's safe in read-only tasks.
 | How does feature X work / trace a flow | `caldec query <entry symbol>`, follow `calls` and `callers`; `--code` on the steps you need |
 | What do I need to see to change a feature? | `caldec query <word> [<dir>/]`: a word that names no symbol answers with the source that mentions it, if that's short (`--code`: always); edit from it without reading the files again |
 | What breaks if I change X? / Change a signature | `caldec query --sites <symbol>`: definition, imports and every call line, with its text |
+| Add a field like an existing one | `caldec query --sites <Class.field>` on the existing one: every line that reads or writes it (`.field`, `"field"`, `field=`, `field:`), code and templates, with its text |
 | Rename a symbol | `caldec rename <symbol> <NewName>`: one call; only that symbol's uses change |
 | Config values, env vars, string literals, comments, docs, other languages | Grep / Read directly (Caldec doesn't index text) |
 | What a function body actually does | `caldec query <symbol> --code`: its summary plus numbered source (80 lines; `--all` for more) |

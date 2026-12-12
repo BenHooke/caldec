@@ -853,3 +853,47 @@ fn a_name_search_in_a_directory_stays_there() {
     let out = query::run(&p, &ix, &Target::Directory("web".into()), Opts::default()).unwrap();
     assert!(out.contains("web/src/ 1 code file\n Side.ts: Side\n"), "{out}");
 }
+
+#[test]
+fn sites_of_a_field_list_the_lines_that_use_it() {
+    let tmp = TempDir::new().unwrap();
+    let d = tmp.path();
+    let p = Project::init(d).unwrap().0;
+    write(
+        &d.join("app/models.py"),
+        "class Check:\n    desc = ''\n    name = ''\n\n    def to_dict(self):\n        return {\"desc\": self.desc}\n",
+    );
+    write(
+        &d.join("app/views.py"),
+        "from app.models import Check\n\n\ndef copy(check):\n    new = Check(desc=check.desc)\n    desc = 'a local'\n    return new\n",
+    );
+    // Names neither the class nor a `check` variable: left out.
+    write(&d.join("app/other.py"), "def f(item):\n    return item.desc\n");
+    // Another class declaring the same field: its methods are named under the line.
+    write(
+        &d.join("app/api.py"),
+        "from app.models import Check\n\n\nclass Spec:\n    desc: str = ''\n\n    def check_desc(self):\n        return True\n",
+    );
+    write(&d.join("app/migrations/0002.py"), "from app.models import Check\nFIELD = 'desc'\n");
+    write(&d.join("app/tests/test_views.py"), "from app.models import Check\nassert Check().desc == ''\n");
+    write(
+        &d.join("templates/details.html"),
+        "<p class=\"desc\">{{ check.desc }}</p>\n<textarea name=\"desc\"></textarea>\n<p>desc</p>\n",
+    );
+    index::run(&p).unwrap();
+    let ix = Index::load(&p).unwrap();
+    let sites = Opts { sites: true, ..Opts::default() };
+    let out = query::run(&p, &ix, &Target::Symbol("Check.desc".into()), sites).unwrap();
+    assert!(out.starts_with("app/models.py#Check.desc :2\nsites (6 in 4 files):\n"), "{out}");
+    assert!(out.contains("app/models.py\n 2 def  desc = ''\n 6 use  return {\"desc\": self.desc}\n"), "{out}");
+    // The keyword argument and the attribute, not the local variable.
+    assert!(out.contains("app/views.py\n 5 use  new = Check(desc=check.desc)\n"), "{out}");
+    assert!(!out.contains("a local"), "{out}");
+    assert!(out.contains("app/api.py\n 5 use  desc: str = ''\n   in Spec :4-8, which also has check_desc :7\n"), "{out}");
+    // Not for the field's own class.
+    assert!(!out.contains("in Check"), "{out}");
+    // In markup, the template expression and the form field, not the CSS class line's plain word.
+    assert!(out.contains("templates/details.html\n 1 use  <p class=\"desc\">{{ check.desc }}</p>\n 2 use  <textarea name=\"desc\"></textarea>\n"), "{out}");
+    assert!(!out.contains("other.py") && !out.contains("app/migrations") && !out.contains(" 3 use  <p>desc"), "{out}");
+    assert!(out.contains("(migrations skipped; 1 more in tests aren't listed)"), "{out}");
+}

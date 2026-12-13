@@ -7,6 +7,8 @@ in a fraction of the tokens that grepping and reading files would take.
 
 **Languages:** TypeScript, Rust and Python today, with more to come.
 
+**Note:** Caldec is currently built for Claude Code, an agent-agnostic MCP server is planned for the future.
+
 ## Installation
 
 ### Requirements
@@ -116,6 +118,10 @@ To remove Caldec from a project: delete `.caldec/` and
 `caldec:end` markers in `AGENTS.md`.
 
 ## Measure it on your own project
+
+If you're feeling generous, I would love to see how Caldec performs on your own
+projects, you can follow our benchmarking guide below and send the results to
+<ben.caldec@gmail.com>, thank you in advance!
 
 See [`docs/benchmarking.md`](docs/benchmarking.md).
 

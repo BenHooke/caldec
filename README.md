@@ -7,13 +7,42 @@ in a fraction of the tokens that grepping and reading files would take.
 
 **Languages:** TypeScript, Rust and Python today, with more to come.
 
-> **Status: early development.**
-> - **Supported languages:** TypeScript (`.ts`, `.tsx`, `.mts`, `.cts`), Rust (`.rs`) and Python (`.py`, `.pyi`). Files in other languages are tracked but not yet indexed.
-> - **Leaves your code alone** unless asked: `caldec apply` and `caldec rename`
->   edit files when called. Otherwise it writes only its own `.caldec/` folder and,
->   on `caldec init`, an `AGENTS.md` section and `.claude/skills/caldec/SKILL.md`
->   (skip those with `--no-agent-files`).
-> - Formats and commands may change without notice. Output reference: [`docs/output_formats.md`](docs/output_formats.md).
+## Installation
+
+### Requirements
+
+- **Rust 1.85+** (edition 2024). Install with [rustup](https://rustup.rs), or update with `rustup update`.
+- **A C compiler**, because the tree-sitter parsers are built from C:
+  - Linux: `gcc` or `clang` (e.g. `sudo apt install build-essential`, `sudo pacman -S base-devel`)
+  - macOS: Xcode Command Line Tools (`xcode-select --install`)
+
+### Linux & Mac
+
+There's no install step yet: build the debug binary and point an alias at it.
+The alias goes in your shell's config file, which depends on your shell (bash,
+zsh, fish, etc.). Not sure which you use? Run `echo $SHELL`.
+
+```sh
+git clone https://github.com/BenHooke/caldec.git caldec && cd caldec
+cargo build
+echo "alias caldec='$PWD/target/debug/caldec'" >> ~/.bashrc   # Linux (bash)
+echo "alias caldec='$PWD/target/debug/caldec'" >> ~/.zshrc    # macOS (zsh, the default)
+```
+
+For fish, use `~/.config/fish/config.fish` instead. Open a new terminal (or
+`source` the file). After pulling changes, run `cargo build` again; the alias
+keeps working.
+
+Coding agents run commands in their own shell, which may not load your aliases.
+If yours can't find `caldec`, symlink the binary onto your `PATH` instead:
+`ln -s "$PWD/target/debug/caldec" ~/.local/bin/caldec` (make sure
+`~/.local/bin` is on your `PATH`; on macOS you may need to create it).
+
+### Windows
+
+**Option 1 (Recommended):** Install Linux.
+
+**Option 2 (Easier):** Use WSL2, untested: see [`docs/caldec_on_windows.md`](docs/caldec_on_windows.md).
 
 ## Early benchmarks
 
@@ -63,43 +92,9 @@ With them, the averages are −9% (Sonnet) and −30% (Haiku).
 Accuracy stayed the same: 99.1% → 99.4% for Sonnet, 99.2% → 98.7% for Haiku.
 Caldec's own output and instructions are counted in these figures.
 
-Known weak spot: on questions in the largest repo, Sonnet often starts with
-the task map (`caldec query <<'TASK'`, below), which is built for code changes,
-and then reads as much as it would have without it. The edit sessions cover
-Python and Rust only; TypeScript is covered by the questions alone.
-
-To measure it on your own project, see [`docs/benchmarking.md`](docs/benchmarking.md).
-
 Treat this as an early signal, not a guarantee: a handful of repos, few runs
 per task, and results vary from run to run and between Claude Code versions.
 Your results will vary with your codebase, model and task.
-
-## Requirements
-
-- **Rust 1.85+** (edition 2024). Install with [rustup](https://rustup.rs), or update with `rustup update`.
-- **A C compiler**, because the tree-sitter parsers are built from C:
-  - Linux: `gcc` or `clang` (e.g. `sudo apt install build-essential`, `sudo pacman -S base-devel`)
-  - macOS: Xcode Command Line Tools (`xcode-select --install`)
-  - Windows: through WSL2, untested: see [`docs/caldec_on_windows.md`](docs/caldec_on_windows.md)
-
-## Build and set up the alias
-
-There's no install step yet: build the debug binary and point an alias at it.
-
-```sh
-git clone https://github.com/BenHooke/caldec.git caldec && cd caldec
-cargo build
-echo "alias caldec='$PWD/target/debug/caldec'" >> ~/.bashrc   # Linux (bash)
-echo "alias caldec='$PWD/target/debug/caldec'" >> ~/.zshrc    # macOS (zsh, the default)
-```
-
-Open a new terminal (or `source` that file). After pulling changes, run
-`cargo build` again; the alias keeps working. `cargo test` runs the test suite.
-
-Coding agents run commands in their own shell, which may not load your aliases.
-If yours can't find `caldec`, symlink the binary onto your `PATH` instead:
-`ln -s "$PWD/target/debug/caldec" ~/.local/bin/caldec` (make sure
-`~/.local/bin` is on your `PATH`; on macOS you may need to create it).
 
 ## Try it
 
@@ -107,33 +102,29 @@ From the root of a project in a supported language:
 
 ```sh
 caldec init                 # creates .caldec/ and the agent instructions
-caldec index                # first run parses everything; later runs are incremental
 caldec query                # overview: directories, most-used symbols, packages
-caldec query src/           # a directory
 caldec query src/main.rs    # a file: symbols with line ranges, imports, users
 caldec query Parser         # a symbol: definition, callers, callees
-caldec query parse          # no exact match: searches names containing it
-caldec query --sites Parser # every line to change before editing or renaming it
-caldec status               # files changed since the last index
 ```
 
-For a new task, paste the task itself: Caldec answers with one map of the code
-it most likely touches, with line ranges to read.
-
-```sh
-caldec query <<'TASK'
-Add an optional `nickname` field to users, returned by the profile API
-TASK
-```
-
-`caldec apply` makes several line edits in one call and prints the edited
-lines with their new numbers (format: `caldec apply --help`).
-
-`query` refreshes the index itself, and paths work from any subdirectory. Add
-`--all` to expand a summarized list. To use it with an agent (Claude Code,
-Codex, etc.), just run `caldec init`: the generated `AGENTS.md` section and
-skill tell the agent to reach for `caldec query` first.
+That's all the setup an agent needs: `caldec init` writes an `AGENTS.md`
+section and a Claude Code skill that tell it to use Caldec. Output reference:
+[`docs/output_formats.md`](docs/output_formats.md).
 
 To remove Caldec from a project: delete `.caldec/` and
 `.claude/skills/caldec/`, and the section between the `caldec:begin` and
 `caldec:end` markers in `AGENTS.md`.
+
+## Measure it on your own project
+
+See [`docs/benchmarking.md`](docs/benchmarking.md).
+
+---
+
+**Status: early development.** Formats and commands may change without notice.
+Supported files: TypeScript (`.ts`, `.tsx`, `.mts`, `.cts`), Rust (`.rs`) and
+Python (`.py`, `.pyi`); files in other languages are tracked but not indexed.
+Caldec leaves your code alone unless asked (`caldec apply` and `caldec rename`
+edit files when called): otherwise it writes only its own `.caldec/` folder
+and, on `caldec init`, the `AGENTS.md` section and
+`.claude/skills/caldec/SKILL.md` (skip those with `--no-agent-files`).

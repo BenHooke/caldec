@@ -25,13 +25,18 @@ through what `caldec init` sets up. Every run was graded automatically.
 another, in one conversation. Each feature is checked by hidden tests on the
 final code (Sonnet, 5 runs each way, 40 runs).
 
-| Repo | Language | Cost change | Correct (without → with) |
+| Repo | Language | Cost change | Checks passed (without → with) |
 |---|---|---|---|
-| [healthchecks/healthchecks](https://github.com/healthchecks/healthchecks) (Django) | Python | **−24%** | same |
-| A Next.js + FastAPI app | Python | **−16%** | same |
-| A Rust + SvelteKit app | Rust | **−14%** | same |
-| A FastAPI + React app | Python | **−10%** | same |
-| **All 4 (average)** | | **−16%** | |
+| [healthchecks/healthchecks](https://github.com/healthchecks/healthchecks) (Django) | Python | **−24%** | 100% → 100% |
+| A Next.js + FastAPI app | Python | **−16%** | 96.5% → 96.5% |
+| A Rust + SvelteKit app | Rust | **−14%** | 100% → 100% |
+| A FastAPI + React app | Python | **−10%** | 100% → 100% |
+| **All 4** | | **−16%** (average) | 99.2% → 99.2% |
+
+The checks missed in the Next.js + FastAPI app are one and the same, missed
+equally with and without Caldec: a feature description that agents read
+differently from its test (capping a tag list before or after removing
+duplicates).
 
 **Questions about the code** (where is X, what calls it, what would a change
 affect), 3 runs each way per question (372 runs):

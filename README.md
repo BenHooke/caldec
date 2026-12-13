@@ -13,7 +13,7 @@ in a fraction of the tokens that grepping and reading files would take.
 >   edit files when called. Otherwise it writes only its own `.caldec/` folder and,
 >   on `caldec init`, an `AGENTS.md` section and `.claude/skills/caldec/SKILL.md`
 >   (skip those with `--no-agent-files`).
-> - Formats and commands may change without notice. Output reference: [`output_formats.md`](output_formats.md).
+> - Formats and commands may change without notice. Output reference: [`docs/output_formats.md`](docs/output_formats.md).
 
 ## Early benchmarks
 
@@ -63,6 +63,8 @@ the task map (`caldec query <<'TASK'`, below), which is built for code changes,
 and then reads as much as it would have without it. The edit sessions cover
 Python and Rust only; TypeScript is covered by the questions alone.
 
+To measure it on your own project, see [`docs/benchmarking.md`](docs/benchmarking.md).
+
 Treat this as an early signal, not a guarantee: a handful of repos, few runs
 per task, and results vary from run to run and between Claude Code versions.
 Your results will vary with your codebase, model and task.
@@ -73,13 +75,14 @@ Your results will vary with your codebase, model and task.
 - **A C compiler**, because the tree-sitter parsers are built from C:
   - Linux: `gcc` or `clang` (e.g. `sudo apt install build-essential`, `sudo pacman -S base-devel`)
   - macOS: Xcode Command Line Tools (`xcode-select --install`)
+  - Windows: through WSL2, untested: see [`docs/caldec_on_windows.md`](docs/caldec_on_windows.md)
 
 ## Build and set up the alias
 
 There's no install step yet: build the debug binary and point an alias at it.
 
 ```sh
-git clone <this repo> caldec && cd caldec
+git clone https://github.com/BenHooke/caldec.git caldec && cd caldec
 cargo build
 echo "alias caldec='$PWD/target/debug/caldec'" >> ~/.bashrc   # Linux (bash)
 echo "alias caldec='$PWD/target/debug/caldec'" >> ~/.zshrc    # macOS (zsh, the default)

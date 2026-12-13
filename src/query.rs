@@ -2,7 +2,7 @@
 //!
 //! Four levels, each small enough to read in one go and pointing at the next:
 //! overview → directory → file → symbol. All output is plain text, one record
-//! per line, deterministic. Format reference: `output_formats.md` §2.
+//! per line, deterministic. Format reference: `docs/output_formats.md` §2.
 //!
 //! Conventions in every view:
 //! - Line ranges come first (`13-21`, or `12` for one line) so the agent can

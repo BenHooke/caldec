@@ -59,9 +59,11 @@ enum Command {
         #[arg(short = 'i', long = "ignore-case", hide = true)]
         _ignore_case: bool,
     },
-    /// Apply many small line edits at once, read from stdin: `path:N text`
-    /// replaces line N, `path:N+ text` inserts after it, `path:N-` deletes it.
-    /// Line numbers are those of the file before the batch
+    /// Apply many line edits at once, read from stdin: `path:N text` replaces
+    /// line N, `path:N-M` replaces lines N to M, `path:N+` inserts after line N,
+    /// `path:N-` deletes it. Lines after a head, up to the next head, are its
+    /// block. Numbers are those before the batch; the edited lines come back
+    /// with their new numbers
     Apply,
     /// Rename a symbol at its definition, imports, calls and (when its name
     /// is unique) other mentions, in every indexed file
@@ -186,7 +188,23 @@ fn run(cli: Cli) -> Result<()> {
                 let target = query::target(&project, &cwd, arg)?;
                 query::run(&project, &ix, &target, opts)
             };
-            if target.len() <= 1 {
+            // `caldec query <<'TASK'` ... `TASK`: the task, whole, on stdin
+            // (its backticks and apostrophes need no quoting there).
+            let piped = if target.is_empty() && !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                let mut text = String::new();
+                let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut text);
+                Some(text).filter(|t| caldec::taskmap::is_task(t))
+            } else {
+                None
+            };
+            if let Some(task) = piped {
+                show(&caldec::taskmap::run(&project, &ix, &task));
+            } else if let [task] = &target[..]
+                && caldec::taskmap::is_task(task)
+                && !cwd.join(task).exists()
+            {
+                show(&caldec::taskmap::run(&project, &ix, task));
+            } else if target.len() <= 1 {
                 show(&answer(target.first().map(String::as_str))?);
             } else {
                 // Several targets: one answer each, a failed one doesn't stop the rest.

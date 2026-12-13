@@ -27,59 +27,110 @@ use std::fmt::Write;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Change {
-    Replace(String),
-    InsertAfter(String),
-    Delete,
+    /// Lines `line..=end` become these lines (none: deleted).
+    Replace(Vec<String>),
+    /// These lines go after `line` (0: at the top).
+    InsertAfter(Vec<String>),
 }
 
 #[derive(Debug, Clone)]
 struct Op {
     file: String,
     line: usize,
+    /// Last line replaced; `line` for one line.
+    end: usize,
     change: Change,
     /// Line of the batch it came from, for error messages.
     at: usize,
 }
 
-fn parse_batch(text: &str) -> Result<Vec<Op>> {
-    let mut ops = Vec::new();
+/// `path:N text`, `path:N+ text`, `path:N-` or `path:N-M [text]`: the path,
+/// first line, last line, the kind and the text on the head line.
+fn parse_head<'a>(raw: &'a str, is_file: &dyn Fn(&str) -> bool) -> Option<(&'a str, usize, usize, char, Option<&'a str>)> {
+    let (head, rest) = match raw.split_once(' ') {
+        Some((h, r)) => (h, Some(r)),
+        None => (raw.trim_end(), None),
+    };
+    let (file, pos) = head.rsplit_once(':')?;
+    if file.is_empty() || !is_file(file) {
+        return None;
+    }
+    if let Some(n) = pos.strip_suffix('+') {
+        return Some((file, n.parse().ok()?, 0, '+', rest));
+    }
+    if let Some(n) = pos.strip_suffix('-') {
+        let n = n.parse().ok()?;
+        return Some((file, n, n, '-', rest));
+    }
+    if let Some((a, b)) = pos.split_once('-') {
+        return Some((file, a.parse().ok()?, b.parse().ok()?, '=', rest));
+    }
+    let n = pos.parse().ok()?;
+    Some((file, n, n, '=', rest))
+}
+
+/// A batch: heads, each optionally followed by more lines of its text (any
+/// line that isn't a head, blank lines included; blank lines before the next
+/// head are dropped).
+fn parse_batch(text: &str, is_file: &dyn Fn(&str) -> bool) -> Result<Vec<Op>> {
+    let mut ops: Vec<Op> = Vec::new();
+    // The last head had no text: its block starts on the next line.
+    let mut bare = false;
     for (i, raw) in text.lines().enumerate() {
         let at = i + 1;
-        if raw.trim().is_empty() {
-            continue;
+        // Shaped like a head, but not a file Caldec tracks: a mistyped path,
+        // never code to insert.
+        if parse_head(raw, is_file).is_none()
+            && let Some((file, ..)) = parse_head(raw, &|f: &str| f.contains('.') && !f.contains(char::is_whitespace))
+        {
+            bail!(
+                "{file}: not a file Caldec tracks (paths are relative to the project root, as `caldec query` prints them; create new files with your editor)"
+            );
         }
-        let (head, rest) = match raw.split_once(' ') {
-            Some((h, r)) => (h, Some(r)),
-            None => (raw.trim_end(), None),
-        };
-        let Some((file, pos)) = head.rsplit_once(':') else {
-            bail!("batch line {at}: expected `path:N text`, `path:N+ text` or `path:N-`, got {raw:?}");
-        };
-        let (num, change) = if let Some(n) = pos.strip_suffix('+') {
-            (n, Change::InsertAfter(rest.unwrap_or("").to_string()))
-        } else if let Some(n) = pos.strip_suffix('-') {
-            if rest.is_some_and(|r| !r.trim().is_empty()) {
-                bail!("batch line {at}: a delete (`{head}`) takes no text");
+        let Some((file, line, end, kind, rest)) = parse_head(raw, is_file) else {
+            match ops.last_mut() {
+                Some(op) => {
+                    let (Change::Replace(t) | Change::InsertAfter(t)) = &mut op.change;
+                    if std::mem::take(&mut bare) {
+                        t.clear();
+                    }
+                    t.push(raw.to_string());
+                }
+                None if raw.trim().is_empty() => {}
+                None => bail!(
+                    "batch line {at}: expected `path:N text`, `path:N+ text`, `path:N-` or `path:N-M`, \
+                     with a path Caldec tracks, got {raw:?}"
+                ),
             }
-            (n, Change::Delete)
-        } else {
-            (pos, Change::Replace(rest.unwrap_or("").to_string()))
+            continue;
         };
-        let line: usize = num
-            .parse()
-            .with_context(|| format!("batch line {at}: {num:?} is not a line number"))?;
+        let first: Vec<String> = rest.map(|r| vec![r.to_string()]).unwrap_or_default();
+        let change = match kind {
+            '+' => Change::InsertAfter(if first.is_empty() { vec![String::new()] } else { first }),
+            '-' => {
+                if rest.is_some_and(|r| !r.trim().is_empty()) {
+                    bail!("batch line {at}: a delete (`{file}:{line}-`) takes no text");
+                }
+                Change::Replace(Vec::new())
+            }
+            _ if end != line => Change::Replace(first),
+            _ => Change::Replace(if first.is_empty() { vec![String::new()] } else { first }),
+        };
         if line == 0 && !matches!(change, Change::InsertAfter(_)) {
             bail!("batch line {at}: lines start at 1 (`path:0+` inserts at the top)");
         }
-        if file.is_empty() {
-            bail!("batch line {at}: missing path");
+        if end < line && kind != '+' {
+            bail!("batch line {at}: {line}-{end} runs backwards");
         }
-        ops.push(Op {
-            file: file.to_string(),
-            line,
-            change,
-            at,
-        });
+        bare = rest.is_none_or(str::is_empty) && kind != '-';
+        ops.push(Op { file: file.to_string(), line, end, change, at });
+    }
+    for op in &mut ops {
+        let (Change::Replace(t) | Change::InsertAfter(t)) = &mut op.change;
+        // Blank lines between one edit and the next head separate them.
+        while t.len() > 1 && t.last().is_some_and(|l| l.trim().is_empty()) {
+            t.pop();
+        }
     }
     if ops.is_empty() {
         bail!("empty batch: nothing to apply");
@@ -91,93 +142,119 @@ fn indent_of(line: &str) -> &str {
     &line[..line.len() - line.trim_start().len()]
 }
 
-/// The text for a new line: as given, or with `like`'s indentation when the
-/// text has none of its own.
-fn with_indent(text: &str, like: &str) -> String {
-    if text.is_empty() || text.starts_with([' ', '\t']) {
-        text.to_string()
-    } else {
-        format!("{}{text}", indent_of(like))
-    }
+/// The new lines: as given, or, when the first has no indentation of its
+/// own, all shifted by `like`'s (keeping their indentation relative to it).
+fn with_indent(text: &[String], like: &str) -> Vec<String> {
+    let shift = match text.iter().find(|t| !t.trim().is_empty()) {
+        Some(f) if !f.starts_with([' ', '\t']) => indent_of(like),
+        _ => "",
+    };
+    text.iter().map(|t| if t.is_empty() { String::new() } else { format!("{shift}{t}") }).collect()
 }
 
-/// Apply `ops` (all for one file) to `source`. Line numbers refer to `source`.
-fn apply_to(file: &str, source: &str, ops: &[&Op]) -> Result<String> {
+/// Apply `ops` (all for one file) to `source`. Line numbers refer to
+/// `source`. Also returns the new line ranges that changed, to show.
+fn apply_to(file: &str, source: &str, ops: &[&Op]) -> Result<(String, Spans)> {
     let lines: Vec<&str> = source.split_inclusive('\n').collect();
     let newline = if source.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut edits: BTreeMap<usize, Vec<&Op>> = BTreeMap::new();
+    let mut replaced: BTreeMap<usize, &Op> = BTreeMap::new();
+    let mut inserts: BTreeMap<usize, Vec<&Op>> = BTreeMap::new();
     for op in ops {
-        if op.line > lines.len() {
-            bail!(
-                "batch line {}: {file} has {} lines, no line {}",
-                op.at,
-                lines.len(),
-                op.line
-            );
+        let last = if matches!(op.change, Change::InsertAfter(_)) { op.line } else { op.end };
+        if last > lines.len() {
+            bail!("batch line {}: {file} has {} lines, no line {last}", op.at, lines.len());
         }
-        edits.entry(op.line).or_default().push(op);
-    }
-    for (line, list) in &edits {
-        let own = list
-            .iter()
-            .filter(|o| !matches!(o.change, Change::InsertAfter(_)))
-            .count();
-        if own > 1 {
-            bail!("{file}:{line} is replaced or deleted more than once in the batch");
+        match op.change {
+            Change::InsertAfter(_) => inserts.entry(op.line).or_default().push(op),
+            Change::Replace(_) => {
+                for n in op.line..=op.end {
+                    if replaced.insert(n, op).is_some() {
+                        bail!("{file}:{n} is replaced or deleted more than once in the batch");
+                    }
+                }
+            }
         }
     }
     let body = |l: &str| l.trim_end_matches(['\n', '\r']).to_string();
     let mut out = String::with_capacity(source.len());
-    let mut push = |out: &mut String, text: &str| {
-        out.push_str(text);
-        out.push_str(newline);
-    };
-    let inserts = |out: &mut String, n: usize, like: &str, push: &mut dyn FnMut(&mut String, &str)| {
-        for op in edits.get(&n).into_iter().flatten() {
-            if let Change::InsertAfter(t) = &op.change {
-                push(out, &with_indent(t, like));
-            }
+    let mut at = 0usize; // lines written so far
+    let mut changed: Vec<(usize, usize)> = Vec::new();
+    let emit = |out: &mut String, at: &mut usize, changed: &mut Vec<(usize, usize)>, text: Vec<String>| {
+        if text.is_empty() {
+            return;
+        }
+        let from = *at + 1;
+        for t in text {
+            out.push_str(&t);
+            out.push_str(newline);
+            *at += 1;
+        }
+        match changed.last_mut() {
+            Some(r) if r.1 + 1 >= from => r.1 = *at,
+            _ => changed.push((from, *at)),
         }
     };
     let first = lines.first().map(|l| body(l)).unwrap_or_default();
-    inserts(&mut out, 0, &first, &mut push);
+    for op in inserts.get(&0).into_iter().flatten() {
+        if let Change::InsertAfter(t) = &op.change {
+            emit(&mut out, &mut at, &mut changed, with_indent(t, &first));
+        }
+    }
     for (i, raw) in lines.iter().enumerate() {
         let n = i + 1;
         let original = body(raw);
-        let own = edits
-            .get(&n)
-            .into_iter()
-            .flatten()
-            .find(|o| !matches!(o.change, Change::InsertAfter(_)));
-        match own.map(|o| &o.change) {
-            Some(Change::Delete) => {}
-            Some(Change::Replace(t)) => push(&mut out, &with_indent(t, &original)),
-            _ => {
-                // Unchanged: keep it byte for byte (a last line may lack a newline).
-                out.push_str(raw);
-                if !raw.ends_with('\n') && edits.get(&n).is_some_and(|l| !l.is_empty()) {
-                    out.push_str(newline);
+        match replaced.get(&n) {
+            Some(op) if op.line == n => {
+                if let Change::Replace(t) = &op.change {
+                    if t.is_empty() {
+                        // Deleted: mark the spot.
+                        match changed.last_mut() {
+                            Some(r) if r.1 >= at => {}
+                            _ => changed.push((at + 1, at)),
+                        }
+                    }
+                    emit(&mut out, &mut at, &mut changed, with_indent(t, &original));
                 }
             }
+            Some(_) => {}
+            None => {
+                // Unchanged: keep it byte for byte (a last line may lack a newline).
+                out.push_str(raw);
+                if !raw.ends_with('\n') && inserts.contains_key(&n) {
+                    out.push_str(newline);
+                }
+                at += 1;
+            }
         }
-        inserts(&mut out, n, &original, &mut push);
+        let anchor = if replaced.contains_key(&n) { lines.get(n.saturating_sub(1)).map(|l| body(l)).unwrap_or_default() } else { original };
+        for op in inserts.get(&n).into_iter().flatten() {
+            if let Change::InsertAfter(t) = &op.change {
+                emit(&mut out, &mut at, &mut changed, with_indent(t, &anchor));
+            }
+        }
     }
     if !source.ends_with('\n') && out.ends_with(newline) && !source.is_empty() {
         // Keep a missing final newline missing.
         out.truncate(out.len() - newline.len());
     }
-    Ok(out)
+    Ok((out, changed))
 }
+
+/// New line ranges that an edit changed.
+type Spans = Vec<(usize, usize)>;
+
+/// Lines of the edited stretches shown back, at most.
+const ECHO_MAX: usize = 80;
 
 /// Apply a batch. Returns the report printed to the agent.
 pub fn run(project: &Project, batch: &str) -> Result<String> {
-    let ops = parse_batch(batch)?;
     let tracked = state::load(project)?;
+    let ops = parse_batch(batch, &|f| tracked.contains_key(f))?;
     let mut by_file: BTreeMap<&str, Vec<&Op>> = BTreeMap::new();
     for op in &ops {
         by_file.entry(op.file.as_str()).or_default().push(op);
     }
-    let mut results: Vec<(&str, String)> = Vec::new();
+    let mut results: Vec<(&str, String, Spans)> = Vec::new();
     for (file, file_ops) in &by_file {
         let Some(record) = tracked.get(*file) else {
             bail!(
@@ -194,7 +271,7 @@ pub fn run(project: &Project, batch: &str) -> Result<String> {
             );
         }
         let source = String::from_utf8(bytes).with_context(|| format!("{file}: not UTF-8"))?;
-        let new = apply_to(file, &source, file_ops)?;
+        let (new, changed) = apply_to(file, &source, file_ops)?;
         if let Some(adapter) = adapter_for(file) {
             let before = adapter.parse(file, source.as_bytes())?.error_lines.len();
             let after = adapter.parse(file, new.as_bytes())?;
@@ -202,10 +279,11 @@ pub fn run(project: &Project, batch: &str) -> Result<String> {
                 // Error positions can cover the whole file; the edits are what to check.
                 let edits: Vec<String> = file_ops
                     .iter()
-                    .map(|o| match o.change {
-                        Change::Replace(_) => o.line.to_string(),
+                    .map(|o| match &o.change {
                         Change::InsertAfter(_) => format!("{}+", o.line),
-                        Change::Delete => format!("{}-", o.line),
+                        Change::Replace(t) if t.is_empty() => format!("{}-", o.line),
+                        Change::Replace(_) if o.end != o.line => format!("{}-{}", o.line, o.end),
+                        Change::Replace(_) => o.line.to_string(),
                     })
                     .collect();
                 bail!(
@@ -215,14 +293,17 @@ pub fn run(project: &Project, batch: &str) -> Result<String> {
                 );
             }
         }
-        results.push((file, new));
+        results.push((file, new, changed));
     }
-    for (file, new) in &results {
+    for (file, new, _) in &results {
         project.write_source(file, new.as_bytes())?;
     }
     // Bring the index up to date, so a follow-up batch or query sees the change.
     index::run(project)?;
-    let shifted = ops.iter().any(|o| !matches!(o.change, Change::Replace(_)));
+    let shifted = ops.iter().any(|o| match &o.change {
+        Change::InsertAfter(_) => true,
+        Change::Replace(t) => t.len() != o.end - o.line + 1,
+    });
     let mut out = String::new();
     let _ = write!(
         out,
@@ -234,8 +315,31 @@ pub fn run(project: &Project, batch: &str) -> Result<String> {
         let _ = write!(out, " {file} ({})", list.len());
     }
     out.push('\n');
+    // The edited stretches as they are now, with their new numbers: no need
+    // to read the file again to check, and the next batch can use them.
+    let mut shown = 0;
+    for (file, new, changed) in &results {
+        let lines: Vec<&str> = new.lines().collect();
+        let _ = writeln!(out, "== {file}");
+        for &(a, b) in changed {
+            if b < a {
+                let _ = writeln!(out, "(deleted before line {a})");
+                continue;
+            }
+            for n in a..=b {
+                if shown >= ECHO_MAX {
+                    break;
+                }
+                let _ = writeln!(out, "{n} {}", lines.get(n - 1).copied().unwrap_or(""));
+                shown += 1;
+            }
+        }
+    }
+    if shown >= ECHO_MAX {
+        out.push_str("(more edited lines not shown)\n");
+    }
     if shifted {
-        out.push_str("lines were inserted or deleted: query again for current line numbers\n");
+        out.push_str("lines moved: the numbers above are current, earlier listings are not\n");
     }
     Ok(out)
 }
@@ -390,9 +494,9 @@ mod tests {
     use super::*;
 
     fn apply(src: &str, batch: &str) -> Result<String> {
-        let ops = parse_batch(batch)?;
+        let ops = parse_batch(batch, &|f| f == "f")?;
         let refs: Vec<&Op> = ops.iter().collect();
-        apply_to("f", src, &refs)
+        apply_to("f", src, &refs).map(|(t, _)| t)
     }
 
     #[test]

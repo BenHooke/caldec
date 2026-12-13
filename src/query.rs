@@ -1030,6 +1030,9 @@ pub(crate) fn cut(sig: &str, max: usize) -> String {
 
 pub fn symbol(project: &Project, ix: &Index, query: &str, opts: Opts) -> Result<String> {
     let matches = find_symbols(ix, query);
+    if opts.sites && same_field(&matches) {
+        return Ok(edit_map_of(project, ix, &matches, opts));
+    }
     // Uses of a field aren't in the index, and a match elsewhere isn't what
     // someone working in `backend/` is after: the source says more.
     let elsewhere = !matches.iter().any(|(f, _)| ix.in_scope(f));
@@ -1851,9 +1854,9 @@ fn uses_field(line: &str, name: &str, template: bool) -> bool {
 const SIBLING_METHODS_MAX: usize = 8;
 
 /// When line `n` of `file` declares a field `short` in another class (`Spec.desc`
-/// for `Check.desc`), that class's methods: a field added next to it may need
-/// what they do (validation, conversion) even when the field listed doesn't.
-fn sibling_class_methods(ix: &Index, file: &str, n: usize, short: &str, field: &str) -> Option<String> {
+/// for `Check.desc`), that class and its methods: a field added next to it may
+/// need what they do (validation, conversion) even when the field listed doesn't.
+fn sibling_class(ix: &Index, file: &str, n: usize, short: &str, field: &str) -> Option<String> {
     let parsed = ix.facts.get(file)?;
     let decl = parsed.symbols.iter().find(|m| {
         m.kind == Kind::Field && m.lines.0 <= n && n <= m.lines.1 && m.name.rsplit('.').next() == Some(short) && m.name != field
@@ -1868,7 +1871,7 @@ fn sibling_class_methods(ix: &Index, file: &str, n: usize, short: &str, field: &
         .map(|m| format!("{} :{}", &m.name[prefix.len()..], m.lines.0))
         .collect();
     if methods.is_empty() {
-        return None;
+        return Some(format!("   in {owner} :{}-{}\n", class.lines.0, class.lines.1));
     }
     let shown: Vec<&str> = methods.iter().take(SIBLING_METHODS_MAX).map(String::as_str).collect();
     Some(format!(
@@ -1885,7 +1888,7 @@ fn sibling_class_methods(ix: &Index, file: &str, n: usize, short: &str, field: &
 /// Migrations are skipped, tests only counted. These are the lines a field
 /// added next to it is likely to need, which calls and imports don't show.
 /// Returns the uses outside tests, and the number in tests.
-fn field_uses<'a>(project: &Project, ix: &'a Index, file: &'a str, s: &Symbol) -> (BTreeMap<&'a str, BTreeMap<usize, &'static str>>, usize) {
+pub(crate) fn field_uses<'a>(project: &Project, ix: &'a Index, file: &'a str, s: &Symbol) -> (BTreeMap<&'a str, BTreeMap<usize, &'static str>>, usize) {
     let mut uses: BTreeMap<&str, BTreeMap<usize, &'static str>> = BTreeMap::new();
     let mut in_tests = 0;
     let Some((owner, short)) = s.name.rsplit_once('.') else {
@@ -2003,15 +2006,63 @@ fn collect_sites<'a>(project: &Project, ix: &'a Index, file: &'a str, s: &'a Sym
 }
 
 fn edit_map(project: &Project, ix: &Index, file: &str, s: &Symbol, opts: Opts) -> String {
-    let id = graph::symbol_id(file, &s.name);
+    edit_map_of(project, ix, &[(file, s)], opts)
+}
+
+/// Several fields with one full name (a Rust `User.city` and the TypeScript
+/// `User.city` it's sent to) are one change: `--sites` lists them together.
+fn same_field(found: &[(&str, &Symbol)]) -> bool {
+    (2..=SAME_FIELD_MAX).contains(&found.len())
+        && found.iter().all(|(_, s)| s.kind == Kind::Field && s.name.contains('.') && s.name == found[0].1.name)
+}
+
+/// At most this many same-named fields are listed together.
+const SAME_FIELD_MAX: usize = 4;
+
+/// The language a file is written in, for telling same-named symbols apart.
+fn language(file: &str) -> Option<&'static str> {
+    Some(match file.rsplit_once('.')?.1 {
+        "rs" => "Rust",
+        "ts" | "tsx" | "mts" | "cts" => "TypeScript",
+        "js" | "jsx" | "mjs" | "cjs" => "JavaScript",
+        "py" | "pyi" => "Python",
+        _ => return None,
+    })
+}
+
+fn span(s: &Symbol) -> String {
+    if s.lines.0 == s.lines.1 {
+        s.lines.0.to_string()
+    } else {
+        format!("{}-{}", s.lines.0, s.lines.1)
+    }
+}
+
+/// `found`: one symbol, or several fields with one full name (see [`same_field`]).
+fn edit_map_of(project: &Project, ix: &Index, found: &[(&str, &Symbol)], opts: Opts) -> String {
+    let (file, s) = found[0];
     let Sites {
-        lines: sites,
-        texts,
+        lines: mut sites,
+        mut texts,
         unique,
         short,
     } = collect_sites(project, ix, file, s);
-    let (mut sites, mut texts) = (sites, texts);
-    let (uses, uses_in_tests) = field_uses(project, ix, file, s);
+    for &(f, o) in &found[1..] {
+        let more = collect_sites(project, ix, f, o);
+        for (g, lines) in more.lines {
+            let entry = sites.entry(g).or_default();
+            for (n, what) in lines {
+                if what == "def" {
+                    entry.insert(n, what);
+                } else {
+                    entry.entry(n).or_insert(what);
+                }
+            }
+        }
+        for (g, t) in more.texts {
+            texts.entry(g).or_insert(t);
+        }
+    }
     let field = s.kind == Kind::Field && s.name.contains('.');
     if field {
         // Plain mentions are noise next to the uses below.
@@ -2020,25 +2071,34 @@ fn edit_map(project: &Project, ix: &Index, file: &str, s: &Symbol, opts: Opts) -
         }
         sites.retain(|_, lines| !lines.is_empty());
     }
-    for (f, lines) in uses {
-        let entry = sites.entry(f).or_default();
-        for (n, what) in lines {
-            entry.entry(n).or_insert(what);
-        }
-        if !texts.contains_key(f)
-            && let Some(t) = read_lines(project, f)
-        {
-            texts.insert(f, t);
+    let mut uses_in_tests = 0;
+    for &(f, o) in found {
+        let (uses, in_tests) = field_uses(project, ix, f, o);
+        uses_in_tests = uses_in_tests.max(in_tests);
+        for (g, lines) in uses {
+            let entry = sites.entry(g).or_default();
+            for (n, what) in lines {
+                entry.entry(n).or_insert(what);
+            }
+            if !texts.contains_key(g)
+                && let Some(t) = read_lines(project, g)
+            {
+                texts.insert(g, t);
+            }
         }
     }
     let total: usize = sites.values().map(|m| m.len()).sum();
     let mut out = String::new();
-    let span = if s.lines.0 == s.lines.1 {
-        s.lines.0.to_string()
+    if let [_] = found {
+        let _ = writeln!(out, "{} :{}", graph::symbol_id(file, &s.name), span(s));
     } else {
-        format!("{}-{}", s.lines.0, s.lines.1)
-    };
-    let _ = writeln!(out, "{id} :{span}\nsites ({total} in {}):", plural(sites.len(), "file"));
+        let _ = writeln!(out, "{} is a field in {} places, listed together:", s.name, found.len());
+        for (f, o) in found {
+            let lang = language(f).map_or(String::new(), |l| format!(" ({l})"));
+            let _ = writeln!(out, " {} :{}{lang}", graph::symbol_id(f, &o.name), span(o));
+        }
+    }
+    let _ = writeln!(out, "sites ({total} in {}):", plural(sites.len(), "file"));
     let mut shown = 0;
     'files: for (f, lines) in &sites {
         let _ = writeln!(out, "{f}");
@@ -2053,7 +2113,7 @@ fn edit_map(project: &Project, ix: &Index, file: &str, s: &Symbol, opts: Opts) -
             let _ = writeln!(out, " {n} {what}  {text}");
             shown += 1;
             if field && *what == "use"
-                && let Some(context) = sibling_class_methods(ix, f, *n, short, &s.name)
+                && let Some(context) = sibling_class(ix, f, *n, short, &s.name)
             {
                 out.push_str(&context);
             }
@@ -2090,10 +2150,10 @@ fn edit_map(project: &Project, ix: &Index, file: &str, s: &Symbol, opts: Opts) -
 /// use it, and agents that don't ignore it at no cost; put in AGENTS.md
 /// instead, it made smaller models do more work.)
 pub const APPLY_HINT_SITES: usize = 6;
-const APPLY_HINT: &str = "to change many of these lines, use one `caldec apply <<'CAL'` ... `CAL` call instead of one edit per line, \
-with lines `path:N new text` (replace), `path:N+ text` (insert after), `path:N-` (delete), \
-numbered as above; text without leading spaces keeps the line's indent. \
-Run it as a command on its own (nothing chained). Refused, writing nothing, if a file changed since this listing.\n";
+const APPLY_HINT: &str = "to change many of these lines, use one `caldec apply <<'CAL'` ... `CAL` call instead of one edit per line: \
+`path:N text` replaces line N, `path:N+ text` inserts after it, `path:N-` deletes it, `path:N-M` replaces lines N-M; \
+lines after a head that aren't heads are more lines of its text (a block). Numbered as above; text without leading spaces takes the line's indent. \
+Run it on its own; it prints the edited lines with their new numbers, so there's no need to read the file again. Refused, writing nothing, if a file changed since this listing.\n";
 
 // ---- dispatch ----
 

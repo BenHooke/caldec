@@ -17,5 +17,6 @@ pub mod project;
 pub mod query;
 pub mod state;
 pub mod symbols;
+pub mod taskmap;
 pub mod types;
 pub mod walk;

@@ -16,7 +16,8 @@ fn setup() -> (tempfile::TempDir, Project) {
 fn applies_and_reindexes() {
     let (tmp, p) = setup();
     let out = apply::run(&p, "a.ts:2 return 2;\n").unwrap();
-    assert_eq!(out, "applied 1 edit in 1 file: a.ts (1)\n");
+    // The edited lines come back with their numbers: no need to read the file to check.
+    assert_eq!(out, "applied 1 edit in 1 file: a.ts (1)\n== a.ts\n2   return 2;\n");
     assert_eq!(fs::read_to_string(tmp.path().join("a.ts")).unwrap(), "export function f() {\n  return 2;\n}\n");
     // The index saw it: a second batch on the same file is accepted.
     apply::run(&p, "a.ts:2 return 3;\n").unwrap();
@@ -93,4 +94,34 @@ fn rename_of_a_shared_name_leaves_a_variable_alone() {
         fs::read_to_string(d.join("src/index.rs")).unwrap(),
         "use crate::state;\npub fn scan_all() -> u8 { state::scan() }\npub fn all() -> u8 {\n    let scan = scan_all();\n    scan + 1\n}\n"
     );
+}
+
+#[test]
+fn a_block_replaces_a_range_keeps_blank_lines_and_comes_back_numbered() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = Project::init(tmp.path()).unwrap().0;
+    fs::write(
+        tmp.path().join("m.py"),
+        "class A:\n    def f(self):\n        return 1\n\n    def g(self):\n        return 2\n",
+    )
+    .unwrap();
+    index::run(&p).unwrap();
+    // A new method after line 3, written without indentation: it takes
+    // line 3's, keeps its own inner indentation and its blank line.
+    // Then lines 5-6 replaced by a block.
+    let out = apply::run(
+        &p,
+        "m.py:3+\n\ndef h(self):\n    return 3\nm.py:5-6 def g(self, x):\n    return x\n\n",
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("m.py")).unwrap(),
+        "class A:\n    def f(self):\n        return 1\n\n        def h(self):\n            return 3\n\n    def g(self, x):\n        return x\n"
+    );
+    assert!(out.contains("== m.py\n4 \n5         def h(self):\n6             return 3\n"), "{out}");
+    assert!(out.contains("8     def g(self, x):\n9         return x\n"), "{out}");
+    assert!(out.contains("lines moved"), "{out}");
+    // A mistyped path is refused, never inserted as code.
+    let err = apply::run(&p, "m.py:1 class B:\nm.yp:2 x\n").unwrap_err().to_string();
+    assert!(err.contains("m.yp: not a file Caldec tracks"), "{err}");
 }

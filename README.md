@@ -9,37 +9,63 @@ in a fraction of the tokens that grepping and reading files would take.
 
 > **Status: early development.**
 > - **Supported languages:** TypeScript (`.ts`, `.tsx`, `.mts`, `.cts`), Rust (`.rs`) and Python (`.py`, `.pyi`). Files in other languages are tracked but not yet indexed.
-> - **Read-only** toward your code. It writes only its own `.caldec/` folder and,
+> - **Leaves your code alone** unless asked: `caldec apply` and `caldec rename`
+>   edit files when called. Otherwise it writes only its own `.caldec/` folder and,
 >   on `caldec init`, an `AGENTS.md` section and `.claude/skills/caldec/SKILL.md`
 >   (skip those with `--no-agent-files`).
 > - Formats and commands may change without notice. Output reference: [`output_formats.md`](output_formats.md).
 
 ## Early benchmarks
 
-Fresh Claude Code agents answered the same code-exploration questions with
-and without Caldec, 5 runs each (900 runs in all, December 2026). The agents
-weren't told about Caldec; they found it through what `caldec init` sets up.
+Fresh Claude Code agents did the same work with and without Caldec (December
+2026, Claude Code 2.1.346). The agents weren't told about Caldec; they found it
+through what `caldec init` sets up. Every run was graded automatically.
 
-| Repo | Language | Files | Questions | Cost change, Sonnet | Cost change, Haiku |
+**Code changes.** Each run is a working session: three features, one after
+another, in one conversation. Each feature is checked by hidden tests on the
+final code (Sonnet, 5 runs each way, 40 runs).
+
+| Repo | Language | Cost change | Correct (without → with) |
+|---|---|---|---|
+| [healthchecks/healthchecks](https://github.com/healthchecks/healthchecks) (Django) | Python | **−24%** | same |
+| A Next.js + FastAPI app | Python | **−16%** | same |
+| A Rust + SvelteKit app | Rust | **−14%** | same |
+| A FastAPI + React app | Python | **−10%** | same |
+| **All 4 (average)** | | **−16%** | |
+
+**Questions about the code** (where is X, what calls it, what would a change
+affect), 3 runs each way per question (372 runs):
+
+| Repo | Language | Files | Questions | Sonnet | Haiku |
 |---|---|---|---|---|---|
-| [twentyhq/twenty](https://github.com/twentyhq/twenty) | TypeScript | ~48,000 | 7 | **−21%** | **−23%** |
-| A Next.js + FastAPI app | Python | ~1,150 | 5 | **−33%** | **−19%** |
-| A FastAPI + React app | Python | ~130 | 5 | **−31%** | **−8%** |
-| A small Django site | Python | ~30 | 2 | **−4%** | **−14%** |
-| A Rust + SvelteKit app | Rust | ~375 | 5 | **−32%** | **−26%** |
-| Caldec itself | Rust | ~35 | 5 | **−27%** | **−27%** |
-| A small Rust TUI | Rust | ~10 | 2 | **−16%** | **−23%** |
-| **All 7 (average)** | | | 31 | **−26%** | **−21%** |
+| [twentyhq/twenty](https://github.com/twentyhq/twenty) | TypeScript | ~48,000 | 7 | +9% | **−28%** |
+| A Next.js + FastAPI app | Python | ~1,150 | 5 | **−16%** | **−37%** |
+| A FastAPI + React app | Python | ~130 | 5 | **−18%** | **−32%** |
+| A Rust + SvelteKit app | Rust | ~375 | 5 | **−9%** | **−27%** |
+| Caldec itself | Rust | ~35 | 5 | **−31%** | **−34%** |
+| **All 5 (average)** | | | 27 | **−13%** | **−32%** |
 
-Accuracy stayed the same: 100% for Sonnet with and without Caldec, 99.5% →
-99.6% for Haiku. Agents read 40–50% less tool output. Caldec's own output and
-instructions account for 14–17% of what remains, and are already counted
-in the figures above.
+Two repos had only 2 questions each (6 runs per condition), too few to
+measure, so they're left out of the averages. Their results:
 
-Treat this as a promising early signal, not a guarantee. Caldec is still in
-early development and testing: these are a handful of repos and a small set of
-read-only tasks, and results vary from run to run. Your results will vary with
-your codebase, model and task.
+| Repo | Language | Files | Questions | Sonnet | Haiku |
+|---|---|---|---|---|---|
+| A small Django site | Python | ~30 | 2 | +26% | **−19%** |
+| A small Rust TUI | Rust | ~10 | 2 | **−26%** | **−22%** |
+
+With them, the averages are −9% (Sonnet) and −30% (Haiku).
+
+Accuracy stayed the same: 99.1% → 99.4% for Sonnet, 99.2% → 98.7% for Haiku.
+Caldec's own output and instructions are counted in these figures.
+
+Known weak spot: on questions in the largest repo, Sonnet often starts with
+the task map (`caldec query <<'TASK'`, below), which is built for code changes,
+and then reads as much as it would have without it. The edit sessions cover
+Python and Rust only; TypeScript is covered by the questions alone.
+
+Treat this as an early signal, not a guarantee: a handful of repos, few runs
+per task, and results vary from run to run and between Claude Code versions.
+Your results will vary with your codebase, model and task.
 
 ## Requirements
 
@@ -79,8 +105,21 @@ caldec query src/           # a directory
 caldec query src/main.rs    # a file: symbols with line ranges, imports, users
 caldec query Parser         # a symbol: definition, callers, callees
 caldec query parse          # no exact match: searches names containing it
+caldec query --sites Parser # every line to change before editing or renaming it
 caldec status               # files changed since the last index
 ```
+
+For a new task, paste the task itself: Caldec answers with one map of the code
+it most likely touches, with line ranges to read.
+
+```sh
+caldec query <<'TASK'
+Add an optional `nickname` field to users, returned by the profile API
+TASK
+```
+
+`caldec apply` makes several line edits in one call and prints the edited
+lines with their new numbers (format: `caldec apply --help`).
 
 `query` refreshes the index itself, and paths work from any subdirectory. Add
 `--all` to expand a summarized list. To use it with an agent (Claude Code,

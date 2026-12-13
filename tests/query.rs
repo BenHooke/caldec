@@ -897,3 +897,37 @@ fn sites_of_a_field_list_the_lines_that_use_it() {
     assert!(!out.contains("other.py") && !out.contains("app/migrations") && !out.contains(" 3 use  <p>desc"), "{out}");
     assert!(out.contains("(migrations skipped; 1 more in tests aren't listed)"), "{out}");
 }
+
+#[test]
+fn sites_of_a_field_in_two_languages_list_both_together() {
+    let tmp = TempDir::new().unwrap();
+    let d = tmp.path();
+    let p = Project::init(d).unwrap().0;
+    write(
+        &d.join("backend/src/user.rs"),
+        "pub struct User {\n    pub id: u32,\n    pub city: Option<String>,\n}\n\npub struct UserRecord {\n    pub city: Option<String>,\n}\n\npub fn show(user: &User) -> String {\n    user.city.clone().unwrap_or_default()\n}\n",
+    );
+    write(
+        &d.join("frontend/src/types.ts"),
+        "export interface User {\n  id: number;\n  city: string | null;\n}\n\nexport function label(user: User) {\n  return user.city ?? '';\n}\n",
+    );
+    index::run(&p).unwrap();
+    let ix = Index::load(&p).unwrap();
+    let sites = Opts { sites: true, ..Opts::default() };
+    let out = query::run(&p, &ix, &Target::Symbol("User.city".into()), sites).unwrap();
+    assert!(
+        out.starts_with(
+            "User.city is a field in 2 places, listed together:\n backend/src/user.rs#User.city :3 (Rust)\n frontend/src/types.ts#User.city :3 (TypeScript)\nsites (5 in 2 files):\n"
+        ),
+        "{out}"
+    );
+    // Both definitions, a same-named field in another struct with its struct, and the uses.
+    assert!(
+        out.contains("backend/src/user.rs\n 3 def  pub city: Option<String>,\n 7 use  pub city: Option<String>,\n   in UserRecord :6-8\n 11 use  user.city.clone().unwrap_or_default()\n"),
+        "{out}"
+    );
+    assert!(out.contains("frontend/src/types.ts\n 3 def  city: string | null;\n 7 use  return user.city ?? '';\n"), "{out}");
+    // Without `--sites`, the two are still told apart.
+    let plain = query::run(&p, &ix, &Target::Symbol("User.city".into()), Opts::default()).unwrap();
+    assert!(!plain.contains("listed together"), "{plain}");
+}

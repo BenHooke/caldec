@@ -19,11 +19,11 @@ pub const MARKER: &str = ".caldec";
 const IGNORE_FILES: &[&str] = &[".gitignore", ".ignore"];
 
 /// The agent instruction files `caldec init` maintains, relative to the root.
-pub const AGENT_FILES: &[&str] = &["AGENTS.md", ".claude/skills/caldec/SKILL.md"];
+pub const AGENT_FILES: &[&str] = &["AGENTS.md", ".claude/skills/caldec/SKILL.md", ".claude/agents/caldec-scout.md", ".claude/agents/caldec-worker.md"];
 
 /// The only paths outside `.caldec/` that Caldec writes: [`AGENT_FILES`], plus
 /// `CLAUDE.md` when `AGENTS.md` is a symlink to it (a common convention).
-pub const AGENT_WRITABLE: &[&str] = &["AGENTS.md", "CLAUDE.md", ".claude/skills/caldec/SKILL.md"];
+pub const AGENT_WRITABLE: &[&str] = &["AGENTS.md", "CLAUDE.md", ".claude/skills/caldec/SKILL.md", ".claude/agents/caldec-scout.md", ".claude/agents/caldec-worker.md"];
 
 #[derive(Debug)]
 pub struct Project {

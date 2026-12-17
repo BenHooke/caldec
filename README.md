@@ -48,55 +48,23 @@ If yours can't find `caldec`, symlink the binary onto your `PATH` instead:
 
 ## Early benchmarks
 
-Fresh Claude Code agents did the same work with and without Caldec (December
-2026, Claude Code 2.1.346). The agents weren't told about Caldec; they found it
-through what `caldec init` sets up. Every run was graded automatically.
+**Code changes.** Fresh Claude Code agents worked through the same sessions
+with and without Caldec: three features, or three bug reports, graded by
+hidden tests. With Caldec, Sonnet hands the work to a Haiku subagent and
+reviews it.
 
-**Code changes.** Each run is a working session: three features, one after
-another, in one conversation. Each feature is checked by hidden tests on the
-final code (Sonnet, 5 runs each way, 40 runs).
-
-| Repo | Language | Cost change | Checks passed (without → with) |
-|---|---|---|---|
-| [healthchecks/healthchecks](https://github.com/healthchecks/healthchecks) (Django) | Python | **−24%** | 100% → 100% |
-| A Next.js + FastAPI app | Python | **−16%** | 96.5% → 96.5% |
-| A Rust + SvelteKit app | Rust | **−14%** | 100% → 100% |
-| A FastAPI + React app | Python | **−10%** | 100% → 100% |
-| **All 4** | | **−16%** (average) | 99.2% → 99.2% |
-
-The checks missed in the Next.js + FastAPI app are one and the same, missed
-equally with and without Caldec: a feature description that agents read
-differently from its test (capping a tag list before or after removing
-duplicates).
-
-**Questions about the code** (where is X, what calls it, what would a change
-affect), 3 runs each way per question (372 runs):
-
-| Repo | Language | Files | Questions | Sonnet | Haiku |
+| Repo | Language | Work | Sonnet | Haiku | Checks passed, Sonnet (without → with) |
 |---|---|---|---|---|---|
-| [twentyhq/twenty](https://github.com/twentyhq/twenty) | TypeScript | ~48,000 | 7 | +9% | **−28%** |
-| A Next.js + FastAPI app | Python | ~1,150 | 5 | **−16%** | **−37%** |
-| A FastAPI + React app | Python | ~130 | 5 | **−18%** | **−32%** |
-| A Rust + SvelteKit app | Rust | ~375 | 5 | **−9%** | **−27%** |
-| Caldec itself | Rust | ~35 | 5 | **−31%** | **−34%** |
-| **All 5 (average)** | | | 27 | **−13%** | **−32%** |
+| [healthchecks/healthchecks](https://github.com/healthchecks/healthchecks) (Django) | Python | features | **−58%** | +6% | 100% → 100% |
+| A Next.js + FastAPI app | Python | features | **−57%** | **−55%** | 99.1% → 100% |
+| A Rust + SvelteKit app | Rust | features | **−54%** | **−25%** | 100% → 100% |
+| A FastAPI + React app | Python | features | **−35%** | **−29%** | 100% → 100% |
+| healthchecks, with planted bugs | Python | bug fixes | **−21%** | +9% | 100% → 93.3% |
+| The FastAPI + React app, with a bug | TypeScript, Python | a front-end change, bug fixes | **−18%** | +18% | 100% → 100% |
+| **Features (average)** | | | **−51%** | **−26%** | 99.8% → 100% |
+| **All 6 (average)** | | | **−41%** | **−13%** | 99.9% → 98.9% |
 
-Two repos had only 2 questions each (6 runs per condition), too few to
-measure, so they're left out of the averages. Their results:
-
-| Repo | Language | Files | Questions | Sonnet | Haiku |
-|---|---|---|---|---|---|
-| A small Django site | Python | ~30 | 2 | +26% | **−19%** |
-| A small Rust TUI | Rust | ~10 | 2 | **−26%** | **−22%** |
-
-With them, the averages are −9% (Sonnet) and −30% (Haiku).
-
-Accuracy stayed the same: 99.1% → 99.4% for Sonnet, 99.2% → 98.7% for Haiku.
-Caldec's own output and instructions are counted in these figures.
-
-Treat this as an early signal, not a guarantee: a handful of repos, few runs
-per task, and results vary from run to run and between Claude Code versions.
-Your results will vary with your codebase, model and task.
+Details, caveats and earlier results: [docs/past_benchmarks.md](docs/past_benchmarks.md).
 
 ## Try it
 
@@ -110,11 +78,13 @@ caldec query Parser         # a symbol: definition, callers, callees
 ```
 
 That's all the setup an agent needs: `caldec init` writes an `AGENTS.md`
-section and a Claude Code skill that tell it to use Caldec. Output reference:
+section and a Claude Code skill that tell it to use Caldec, and two Haiku
+subagents in `.claude/agents/`: `caldec-worker`, which makes changes, and
+`caldec-scout`, which answers questions. Output reference:
 [`docs/output_formats.md`](docs/output_formats.md).
 
-To remove Caldec from a project: delete `.caldec/` and
-`.claude/skills/caldec/`, and the section between the `caldec:begin` and
+To remove Caldec from a project: delete `.caldec/`,
+`.claude/skills/caldec/` and `.claude/agents/caldec-{worker,scout}.md`, and the section between the `caldec:begin` and
 `caldec:end` markers in `AGENTS.md`.
 
 ## Measure it on your own project

@@ -1,7 +1,7 @@
 # Benchmarking Caldec on your own project
 
 These steps measure whether Caldec saves tokens on your code, in the same way
-as the results in the README, so results from different people can be
+as the results in the README and [past_benchmarks.md](past_benchmarks.md), so results from different people can be
 compared. A benchmark spends real tokens: start small (step 5).
 
 ## What you need

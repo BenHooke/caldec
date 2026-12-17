@@ -2,7 +2,7 @@
 //! skill, and the write guard for paths outside `.caldec/`.
 
 use caldec::agents::{
-    self, AGENTS_MD, AGENTS_SECTION, BEGIN, END, Outcome, SKILL, SKILL_MARKER, SKILL_MD,
+    self, AGENTS_MD, AGENTS_SECTION, BEGIN, END, Outcome, SCOUT, SCOUT_MD, SKILL, WORKER, WORKER_MD, SKILL_MARKER, SKILL_MD,
     merge_agents_md,
 };
 use caldec::project::Project;
@@ -34,12 +34,14 @@ fn block() -> String {
 // ---- install ----
 
 #[test]
-fn fresh_project_gets_both_files() {
+fn fresh_project_gets_every_file() {
     let tmp = TempDir::new().unwrap();
     let p = init(tmp.path());
-    assert_eq!(outcomes(&p), [Outcome::Created, Outcome::Created]);
+    assert_eq!(outcomes(&p), [Outcome::Created, Outcome::Created, Outcome::Created, Outcome::Created]);
     assert_eq!(read(&tmp.path().join(AGENTS_MD)), block());
     assert_eq!(read(&tmp.path().join(SKILL_MD)), SKILL);
+    assert_eq!(read(&tmp.path().join(SCOUT_MD)), SCOUT);
+    assert_eq!(read(&tmp.path().join(WORKER_MD)), WORKER);
 }
 
 #[test]
@@ -47,7 +49,7 @@ fn install_is_idempotent() {
     let tmp = TempDir::new().unwrap();
     let p = init(tmp.path());
     agents::install(&p).unwrap();
-    assert_eq!(outcomes(&p), [Outcome::Unchanged, Outcome::Unchanged]);
+    assert_eq!(outcomes(&p), [Outcome::Unchanged, Outcome::Unchanged, Outcome::Unchanged, Outcome::Unchanged]);
 }
 
 #[test]

@@ -1,0 +1,113 @@
+# Past benchmarks
+
+Every benchmark Caldec has published, newest first. In each one, fresh Claude
+Code agents did the same work with and without Caldec. They weren't told
+about Caldec, and found it through what `caldec init` sets up. Every run was
+graded automatically. To run the benchmark on your own code, see
+[benchmarking.md](benchmarking.md).
+
+Compare results within one benchmark, not across them. Caldec changed between
+benchmarks, and so did Claude Code: a newer version changed how much agents
+read without Caldec, which moved the baselines.
+
+## December 17, 2026: Haiku subagents
+
+Claude Code 2.1.346. In this version, `caldec init` also sets up Haiku
+subagents that Sonnet hands changes and questions to.
+
+**Code changes.** Each run is a working session in one conversation: three
+features one after another, or three bug reports described only by their
+symptoms. Hidden tests check the final code. With Caldec, Sonnet hands each
+change to a Haiku subagent that `caldec init` sets up (`caldec-worker`), then
+runs the checks and reviews the diff; Haiku does the work itself. 5 runs each
+way per feature session, 3 per bug session (112 runs).
+
+| Repo | Language | Work | Sonnet | Haiku | Checks passed, Sonnet (without → with) |
+|---|---|---|---|---|---|
+| [healthchecks/healthchecks](https://github.com/healthchecks/healthchecks) (Django) | Python | features | **−58%** | +6% | 100% → 100% |
+| A Next.js + FastAPI app | Python | features | **−57%** | **−55%** | 99.1% → 100% |
+| A Rust + SvelteKit app | Rust | features | **−54%** | **−25%** | 100% → 100% |
+| A FastAPI + React app | Python | features | **−35%** | **−29%** | 100% → 100% |
+| healthchecks, with planted bugs | Python | bug fixes | **−21%** | +9% | 100% → 93.3% |
+| The FastAPI + React app, with a bug | TypeScript, Python | a front-end change, bug fixes | **−18%** | +18% | 100% → 100% |
+| **Features (average)** | | | **−51%** | **−26%** | 99.8% → 100% |
+| **All 6 (average)** | | | **−41%** | **−13%** | 99.9% → 98.9% |
+
+- The saving is largest on feature work, where Haiku does most of the
+  reading and writing. On short bug fixes, Sonnet's own start-up and review
+  are most of the cost.
+- Sessions with the subagent took about 2.3× as long, because it works one
+  step at a time.
+- The one check the Sonnet sessions missed with Caldec is a hard bug (two
+  overlapping runs of a job). It was missed in 1 of 3 runs here, and in 1 of
+  5 runs either way across this benchmark and an earlier probe.
+- Haiku checks passed: 98.0% → 99.3%. Haiku's saving comes from long
+  sessions, where without Caldec it sometimes goes round in circles. On
+  short bug fixes, Caldec's instructions cost it a little.
+
+## December 13, 2026: task maps and working sessions
+
+Claude Code 2.1.346. In this version, a task given to `caldec query` returns a
+map of the code it touches, and `caldec apply` edits by line number.
+
+**Code changes.** Each run is a working session: three features, one after
+another, in one conversation. Each feature is checked by hidden tests on the
+final code (Sonnet, 5 runs each way, 40 runs).
+
+| Repo | Language | Cost change | Checks passed (without → with) |
+|---|---|---|---|
+| [healthchecks/healthchecks](https://github.com/healthchecks/healthchecks) (Django) | Python | **−24%** | 100% → 100% |
+| A Next.js + FastAPI app | Python | **−16%** | 96.5% → 96.5% |
+| A Rust + SvelteKit app | Rust | **−14%** | 100% → 100% |
+| A FastAPI + React app | Python | **−10%** | 100% → 100% |
+| **All 4** | | **−16%** (average) | 99.2% → 99.2% |
+
+The checks missed in the Next.js + FastAPI app are one and the same, missed
+equally with and without Caldec: a feature description that agents read
+differently from its test (capping a tag list before or after removing
+duplicates).
+
+**Questions about the code** (where is X, what calls it, what would a change
+affect), 3 runs each way per question (372 runs):
+
+| Repo | Language | Files | Questions | Sonnet | Haiku |
+|---|---|---|---|---|---|
+| [twentyhq/twenty](https://github.com/twentyhq/twenty) | TypeScript | ~48,000 | 7 | +9% | **−28%** |
+| A Next.js + FastAPI app | Python | ~1,150 | 5 | **−16%** | **−37%** |
+| A FastAPI + React app | Python | ~130 | 5 | **−18%** | **−32%** |
+| A Rust + SvelteKit app | Rust | ~375 | 5 | **−9%** | **−27%** |
+| Caldec itself | Rust | ~35 | 5 | **−31%** | **−34%** |
+| **All 5 (average)** | | | 27 | **−13%** | **−32%** |
+
+Two repos had only 2 questions each (6 runs per condition), too few to
+measure, so they're left out of the averages. Their results:
+
+| Repo | Language | Files | Questions | Sonnet | Haiku |
+|---|---|---|---|---|---|
+| A small Django site | Python | ~30 | 2 | +26% | **−19%** |
+| A small Rust TUI | Rust | ~10 | 2 | **−26%** | **−22%** |
+
+With them, the averages are −9% (Sonnet) and −30% (Haiku).
+
+Accuracy stayed the same: 99.1% → 99.4% for Sonnet, 99.2% → 98.7% for Haiku.
+Caldec's own output and instructions are counted in these figures.
+
+## December 5, 2026: questions only
+
+Code-exploration questions, 5 runs each way per question (900 runs in all).
+
+| Repo | Language | Files | Questions | Cost change, Sonnet | Cost change, Haiku |
+|---|---|---|---|---|---|
+| [twentyhq/twenty](https://github.com/twentyhq/twenty) | TypeScript | ~48,000 | 7 | **−21%** | **−23%** |
+| A Next.js + FastAPI app | Python | ~1,150 | 5 | **−33%** | **−19%** |
+| A FastAPI + React app | Python | ~130 | 5 | **−31%** | **−8%** |
+| A small Django site | Python | ~30 | 2 | **−4%** | **−14%** |
+| A Rust + SvelteKit app | Rust | ~375 | 5 | **−32%** | **−26%** |
+| Caldec itself | Rust | ~35 | 5 | **−27%** | **−27%** |
+| A small Rust TUI | Rust | ~10 | 2 | **−16%** | **−23%** |
+| **All 7 (average)** | | | 31 | **−26%** | **−21%** |
+
+Accuracy stayed the same: 100% for Sonnet with and without Caldec, 99.5% →
+99.6% for Haiku. Agents read 40–50% less tool output. Caldec's own output and
+instructions account for 14–17% of what remains, and are already counted
+in the figures above.

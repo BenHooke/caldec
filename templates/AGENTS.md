@@ -18,15 +18,17 @@ caldec apply <<'CAL'            # edit lines by the numbers an answer showed, ma
 CAL
 ```
 
-- **Start a task with its map** (above), then query names from it as needed.
-  Skip it when the task names the exact file and spot: just edit.
+- **Sonnet or Opus: delegate first**, before exploring: a code change, as
+  given, to the `caldec-worker` subagent, then run the checks and read only
+  the `git diff` hunks in doubt; a question to `caldec-scout`. Haiku or no
+  subagents: use the map.
 - Answers are short and complete: don't pipe them to `head`. Source in them is
   exact: edit from it, don't read those files again. `--code` adds a symbol's source.
 - **Query, then read.** Run queries on their own (no `cat` or `sed` in the
   same command) and read the answer first. Then read only the line ranges it
   gives (`sed -n 120,160p file`), never whole files.
 - Several at once: `caldec query A B src/c.ts`. To trace a flow, follow `calls`.
-- To add a field like an existing one, `--sites Class.field` lists every line using that field.
+- Adding a field like an existing one: `--sites Class.field` lists its every use.
 - Grep for config, comments and docs: it answers from code.
 - `12-30` lines, `→` calls, `←N` used in N files; `path#Name` when a name is
   ambiguous. Never edit `.caldec/`.

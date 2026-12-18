@@ -191,9 +191,7 @@ fn run(cli: Cli) -> Result<()> {
             // `caldec query <<'TASK'` ... `TASK`: the task, whole, on stdin
             // (its backticks and apostrophes need no quoting there).
             let piped = if target.is_empty() && !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-                let mut text = String::new();
-                let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut text);
-                Some(text).filter(|t| caldec::taskmap::is_task(t))
+                piped_stdin().filter(|t| caldec::taskmap::is_task(t))
             } else {
                 None
             };
@@ -292,5 +290,38 @@ fn print_changes(changes: &[Change]) {
             Change::Deleted(p) => println!("D {p}"),
             Change::Renamed { from, to } => println!("R {from} -> {to}"),
         }
+    }
+}
+
+/// What's piped to stdin, if anything arrives. A heredoc is written before
+/// the command starts, so its first bytes are there at once; a pipe that is
+/// open but idle (an inherited one from a shell) gives nothing, instead of
+/// a wait forever for its end.
+fn piped_stdin() -> Option<String> {
+    use std::io::Read;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    enum Got {
+        Started,
+        Done(String),
+    }
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin().lock();
+        let mut first = [0u8; 8192];
+        let n = stdin.read(&mut first).unwrap_or(0);
+        let mut bytes = first[..n].to_vec();
+        if n > 0 {
+            let _ = tx.send(Got::Started);
+            let _ = stdin.read_to_end(&mut bytes);
+        }
+        let _ = tx.send(Got::Done(String::from_utf8_lossy(&bytes).into_owned()));
+    });
+    match rx.recv_timeout(Duration::from_millis(300)).ok()? {
+        Got::Done(text) => Some(text),
+        Got::Started => match rx.recv().ok()? {
+            Got::Done(text) => Some(text),
+            Got::Started => None,
+        },
     }
 }

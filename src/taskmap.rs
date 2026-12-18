@@ -254,7 +254,10 @@ struct FileHits<'a> {
 }
 
 pub fn run(project: &Project, ix: &Index, task: &str) -> String {
-    let files: Vec<&str> = ix.tracked().filter(|f| !is_test(f) && ix.facts.contains_key(*f)).collect();
+    // Code only, as benchmarked: templates, stylesheets, config and docs are
+    // found from the code (`--sites`, file views), not ranked with it.
+    let files: Vec<&str> =
+        ix.tracked().filter(|f| !is_test(f) && ix.facts.contains_key(*f) && !crate::lang::is_format(f)).collect();
     let mut raw = terms(task);
     let words = raw.len();
     raw.extend(phrases(task));
@@ -576,7 +579,7 @@ fn spread<'a>(ix: &'a Index, hits: &mut Vec<FileHits<'a>>, terms: &[Term]) -> Ha
                 continue;
             }
             let Some((to, name)) = e.to.split_once('#') else { continue };
-            if to == file || !ix.facts.contains_key(to) || is_test(to) {
+            if to == file || !ix.facts.contains_key(to) || is_test(to) || crate::lang::is_format(to) {
                 continue;
             }
             let t = tie(name, terms);
@@ -600,6 +603,9 @@ fn spread<'a>(ix: &'a Index, hits: &mut Vec<FileHits<'a>>, terms: &[Term]) -> Ha
         }
     }
     for (file, g) in extra {
+        if crate::lang::is_format(&file) {
+            continue;
+        }
         if let Some((f, _)) = ix.facts.get_key_value(file.as_str()) {
             match hits.iter_mut().find(|h| h.file == f.as_str()) {
                 Some(h) => h.score += g,

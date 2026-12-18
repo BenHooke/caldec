@@ -13,8 +13,9 @@ without reading the files again. Never edit anything.
 2. Follow the names it lists: `caldec query <Name>` (definition, callers,
    callees), `caldec query --sites <Name>` (every line a change to it touches),
    `--code` for a symbol's source. Read only line ranges
-   (`sed -n 120,160p file`), never whole files. Grep only for config,
-   templates, SQL, migrations and docs.
+   (`sed -n 120,160p file`), never whole files. Tables, columns, CSS
+   classes, templates and config keys are indexed too. Grep only for
+   comments, docs and string literals.
 3. Stop as soon as you know where every part of the change goes.
 
 Reply with the brief only, under 150 lines:

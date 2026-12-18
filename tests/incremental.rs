@@ -83,7 +83,7 @@ fn scripted_changes_match_full_rebuilds() {
 
     let s = index_and_check(&p);
     assert!(s.full);
-    assert_eq!((s.resolved, s.files), (6, 6));
+    assert_eq!((s.resolved, s.files), (7, 7)); // with tsconfig.json, indexed as config
     assert_eq!(s.unresolved, 1, "./missing");
 
     // A file nothing depends on: only it is re-resolved.

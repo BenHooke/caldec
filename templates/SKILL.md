@@ -7,7 +7,9 @@ description: Full reference for the `caldec` CLI (query, rename, apply). AGENTS.
 # Caldec
 
 Caldec keeps a structural index of this project in `.caldec/`: every
-TypeScript, Rust and Python file's symbols, its imports, and the call graph. `caldec query`
+TypeScript, Rust and Python file's symbols, its imports, and the call graph,
+plus the outline of the files around the code (SQL, templates, CSS, config,
+Markdown). `caldec query`
 prints that index in a compact, line-oriented form. A whole-project overview
 is a few hundred tokens. A file view is usually 10-15% of the file's size.
 Answering "how does X work, and what would changing it affect?" this way
@@ -23,7 +25,7 @@ and the broader the question, the more it saves.
 Skip it when you already know the spot: the task names the file and the
 change, or one grep or one short file answers it. A query there only adds a
 step. Caldec indexes declarations, not text, so go straight to Grep for
-config values, env vars, string literals, comments, docs, and files in other
+env vars, string literals, comments, prose in docs, and files in other
 languages (see the table).
 
 `caldec query` never modifies project files. It only refreshes its own cache
@@ -43,7 +45,8 @@ in `.caldec/`, so it's safe in read-only tasks.
 | What breaks if I change X? / Change a signature | `caldec query --sites <symbol>`: definition, imports and every call line, with its text |
 | Add a field like an existing one | `caldec query --sites <Class.field>` on the existing one: every line that reads or writes it (`.field`, `"field"`, `field=`, `field:`), code and templates, with its text |
 | Rename a symbol | `caldec rename <symbol> <NewName>`: one call; only that symbol's uses change |
-| Config values, env vars, string literals, comments, docs, other languages | Grep / Read directly (Caldec doesn't index text) |
+| A table or column, CSS class, template, config key | `caldec query <name>` / `<file>`, and `--sites <name>` for every line that mentions it (see Limits) |
+| Env vars, string literals, comments, prose in docs, other languages | Grep / Read directly (Caldec doesn't index text) |
 | What a function body actually does | `caldec query <symbol> --code`: its summary plus numbered source (80 lines; `--all` for more) |
 
 ## Workflow
@@ -142,8 +145,21 @@ calls (1): UserRepo.load
 
 ## Limits
 
-- **Only TypeScript, Rust and Python are indexed.** JavaScript and other languages
-  aren't, so querying such a file gives `not indexed`.
+- **Code: TypeScript, Rust and Python.** JavaScript and other languages
+  aren't indexed, so querying such a file gives `not indexed`.
+- **Around the code, outlines only:** SQL (`.sql`: tables, `table.column`,
+  views, indexes, functions, types, from `CREATE` and `ALTER TABLE`); HTML
+  and Jinja/Django/Twig/Nunjucks templates (`{% block %}`, `{% macro %}`,
+  elements with an `id`, forms; `extends`/`include` are imports); CSS and
+  SCSS (a rule is named by the rightmost class or id of its selector;
+  `--vars`, `$vars`, mixins, keyframes); JSON, YAML and TOML (keys two levels
+  deep, `section.key`); Markdown (sections, named by their anchor slug).
+  These are used by being mentioned, not called: a symbol view lists the
+  files that mention its name, `--sites` lists every such line (a column:
+  where its table is named too), and a template's file view lists the code
+  that names it (`named in:`). Task maps stay code-only. Lock files,
+  minified CSS, files over 256 KB and tools' hidden directories (`.sqlx/`,
+  `.next/`; not `.github/`) are skipped.
 - **Calls are inferred by name** (imports and refs are exact), so
   `no known users` doesn't prove a symbol is dead.
   - TypeScript: resolved for local and imported functions, `ns.f()`,

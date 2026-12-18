@@ -584,6 +584,22 @@ pub fn file(project: &Project, ix: &Index, path: &str, opts: Opts) -> Result<Str
         .filter_map(|e| ix.owner(&e.from))
         .filter(|f| *f != path)
         .collect();
+    // A template, stylesheet or SQL file is used by being named:
+    // `render(request, "front/channels.html")`, `include_str!("init.sql")`.
+    let mut users = users;
+    let mut mentioned: Vec<(&str, usize)> = Vec::new();
+    if crate::lang::is_format(path) && !crate::lang::is_prose(path) {
+        let name = reference_name(path);
+        let files: Vec<&str> = ix
+            .tracked()
+            .filter(|f| *f != path && !users.contains(f) && crate::lang::may_use_names(f))
+            .collect();
+        for (f, lines) in crate::gather::files_where(project, &files, &|t: &str| names_file(t, name)) {
+            mentioned.push((f, lines.iter().filter(|l| names_file(l, name)).count()));
+        }
+        mentioned.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        users.extend(mentioned.iter().map(|(f, _)| *f));
+    }
     let _ = writeln!(
         out,
         "{path}: {}, used in {} other {}",
@@ -617,6 +633,15 @@ pub fn file(project: &Project, ix: &Index, path: &str, opts: Opts) -> Result<Str
     let unresolved = graph::unresolved_imports(project, &ix.files, path)?;
     if !unresolved.is_empty() {
         let _ = writeln!(out, "unresolved: {}", capped(&unresolved));
+    }
+    if !mentioned.is_empty() {
+        let shown: Vec<String> = mentioned.iter().take(LIST_MAX).map(|(f, n)| format!("{f} ({n})")).collect();
+        let more = mentioned.len().saturating_sub(LIST_MAX);
+        let more = if more > 0 { format!(", +{more} more") } else { String::new() };
+        let _ = writeln!(out, "named in: {}{more}", shown.join(", "));
+        for (f, _) in &mentioned {
+            users.remove(f);
+        }
     }
     if !users.is_empty() {
         let users: Vec<&str> = users.into_iter().collect();
@@ -716,7 +741,13 @@ fn outline(ix: &Index, path: &str, parsed: &Parsed, detail: Detail) -> String {
             fields.clear();
         }
     };
+    let mut last_bytes = None;
     for s in parsed.symbols.iter().filter(|s| !shown_elsewhere(parsed, s)) {
+        // A stylesheet rule with several selectors is one symbol per name:
+        // listed once.
+        if last_bytes.replace(s.bytes) == Some(s.bytes) {
+            continue;
+        }
         let depth = match s.name.split_once('.') {
             Some((container, _)) if containers.contains(container) => 1,
             _ => 0,
@@ -1030,7 +1061,7 @@ pub(crate) fn cut(sig: &str, max: usize) -> String {
 
 pub fn symbol(project: &Project, ix: &Index, query: &str, opts: Opts) -> Result<String> {
     let matches = find_symbols(ix, query);
-    if opts.sites && same_field(&matches) {
+    if opts.sites && (same_field(&matches) || same_mention(&matches)) {
         return Ok(edit_map_of(project, ix, &matches, opts));
     }
     // Uses of a field aren't in the index, and a match elsewhere isn't what
@@ -1743,7 +1774,9 @@ fn symbol_detail(
     if !calls.is_empty() {
         let _ = writeln!(out, "calls ({}): {}", calls.len(), capped(&calls));
     }
-    if imported_by.is_empty() && callers.is_empty() {
+    if crate::lang::is_format(file) {
+        out.push_str(&mentioned_in(project, ix, file, s));
+    } else if imported_by.is_empty() && callers.is_empty() {
         out.push_str("no known users (calls are matched by name; dynamic use isn't seen)\n");
     }
     if opts.code {
@@ -1810,6 +1843,50 @@ fn read_lines(project: &Project, file: &str) -> Option<Vec<String>> {
 }
 
 /// True if `name` occurs in `line` as a whole word.
+/// How code names a file of the formats around it: the path under its
+/// `templates/` or `static/` directory (`front/channels.html`), else its
+/// file name (`0001_init.sql`).
+fn reference_name(path: &str) -> &str {
+    for dir in ["templates/", "static/"] {
+        if let Some(i) = path.rfind(dir)
+            && (i == 0 || path.as_bytes()[i - 1] == b'/') {
+                return &path[i + dir.len()..];
+            }
+    }
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// `text` names the file `name`, not a longer path ending in it
+/// (`emails/base.html` doesn't name `base.html`).
+fn names_file(text: &str, name: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/');
+    text.match_indices(name).any(|(i, _)| {
+        !text[..i].chars().next_back().is_some_and(part) && !text[i + name.len()..].chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_')
+    })
+}
+
+/// For a symbol of the formats around code: the other files that mention
+/// its name as a whole word, with how many lines each.
+fn mentioned_in(project: &Project, ix: &Index, file: &str, s: &Symbol) -> String {
+    let short = s.name.rsplit('.').next().unwrap_or(&s.name);
+    let files: Vec<&str> = ix.tracked().filter(|f| *f != file && crate::lang::may_use_names(f)).collect();
+    let found = crate::gather::files_where(project, &files, &|t: &str| has_word(t, short));
+    if found.is_empty() {
+        return "not mentioned in other files\n".to_string();
+    }
+    let mut counted: Vec<(&str, usize)> =
+        found.iter().map(|(f, lines)| (*f, lines.iter().filter(|l| has_word(l, short)).count())).collect();
+    counted.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    let shown: Vec<String> = counted.iter().take(LIST_MAX).map(|(f, n)| format!("{f} ({n})")).collect();
+    let more = counted.len().saturating_sub(LIST_MAX);
+    let more = if more > 0 { format!(", +{more} more") } else { String::new() };
+    format!(
+        "mentioned in {}: {}{more} (`--sites` lists the lines)\n",
+        plural(counted.len(), "other file"),
+        shown.join(", ")
+    )
+}
+
 fn has_word(line: &str, name: &str) -> bool {
     let word = |c: char| c.is_alphanumeric() || c == '_';
     line.match_indices(name).any(|(i, _)| {
@@ -1904,7 +1981,7 @@ pub(crate) fn field_uses<'a>(project: &Project, ix: &'a Index, file: &'a str, s:
     }
     for path in ix.files.keys() {
         let path = path.as_str();
-        if path.split('/').any(|d| d == "migrations") {
+        if path.split('/').any(|d| d == "migrations") || crate::lang::is_prose(path) {
             continue;
         }
         let ext = path.rsplit_once('.').map_or("", |(_, e)| e);
@@ -1974,14 +2051,33 @@ fn collect_sites<'a>(project: &Project, ix: &'a Index, file: &'a str, s: &'a Sym
             EdgeKind::Import => {}
         }
     }
-    let unique = ix
-        .facts
-        .values()
-        .flat_map(|p| &p.symbols)
-        .filter(|o| o.name.rsplit('.').next() == Some(short))
-        .count()
-        == 1;
+    // The formats around code (a CSS class, a column, a template block) are
+    // used by being mentioned: every whole-word mention in the project counts.
+    let format = crate::lang::is_format(file);
+    let unique = format
+        || ix
+            .facts
+            .values()
+            .flat_map(|p| &p.symbols)
+            .filter(|o| o.name.rsplit('.').next() == Some(short))
+            .count()
+            == 1;
     let mut texts: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    if format {
+        let files: Vec<&str> = ix.tracked().filter(|f| crate::lang::may_use_names(f)).collect();
+        // A column or key: where its table or section is named too.
+        let owner = s.name.rsplit_once('.').map(|(o, _)| o.rsplit('.').next().unwrap_or(o));
+        let test = |t: &str| has_word(t, short) && owner.is_none_or(|o| has_word(t, o));
+        for (f, lines) in crate::gather::files_where(project, &files, &test) {
+            let entry = sites.entry(f).or_default();
+            for (i, l) in lines.iter().enumerate() {
+                if has_word(l, short) {
+                    entry.entry(i + 1).or_insert("text");
+                }
+            }
+            texts.insert(f, lines);
+        }
+    }
     let files: Vec<&str> = sites.keys().copied().collect();
     for f in files {
         let Some(lines) = read_lines(project, f) else {
@@ -2018,6 +2114,14 @@ fn same_field(found: &[(&str, &Symbol)]) -> bool {
 
 /// At most this many same-named fields are listed together.
 const SAME_FIELD_MAX: usize = 4;
+
+/// Several symbols of the formats around code with one name (a CSS class
+/// styled in three rules, and the template element with that id) are one
+/// change: they're used by being mentioned, so `--sites` lists them together.
+fn same_mention(found: &[(&str, &Symbol)]) -> bool {
+    found.len() >= 2
+        && found.iter().all(|(f, s)| crate::lang::is_format(f) && s.name == found[0].1.name)
+}
 
 /// The language a file is written in, for telling same-named symbols apart.
 fn language(file: &str) -> Option<&'static str> {
@@ -2063,7 +2167,8 @@ fn edit_map_of(project: &Project, ix: &Index, found: &[(&str, &Symbol)], opts: O
             texts.entry(g).or_insert(t);
         }
     }
-    let field = s.kind == Kind::Field && s.name.contains('.');
+    // A column or config key is used by being mentioned: its mentions stay.
+    let field = s.kind == Kind::Field && s.name.contains('.') && !crate::lang::is_format(file);
     if field {
         // Plain mentions are noise next to the uses below.
         for lines in sites.values_mut() {
@@ -2092,7 +2197,8 @@ fn edit_map_of(project: &Project, ix: &Index, found: &[(&str, &Symbol)], opts: O
     if let [_] = found {
         let _ = writeln!(out, "{} :{}", graph::symbol_id(file, &s.name), span(s));
     } else {
-        let _ = writeln!(out, "{} is a field in {} places, listed together:", s.name, found.len());
+        let what = if s.kind == Kind::Field { "a field" } else { "defined" };
+        let _ = writeln!(out, "{} is {what} in {} places, listed together:", s.name, found.len());
         for (f, o) in found {
             let lang = language(f).map_or(String::new(), |l| format!(" ({l})"));
             let _ = writeln!(out, " {} :{}{lang}", graph::symbol_id(f, &o.name), span(o));

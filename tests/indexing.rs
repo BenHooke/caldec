@@ -38,14 +38,14 @@ fn first_index_parses_supported_files_only() {
         &tmp.path().join("src/b.tsx"),
         "export const B = () => null;",
     );
-    write(&tmp.path().join("README.md"), "# hi");
+    write(&tmp.path().join("notes.txt"), "# hi");
 
     let r = index::run(&p).unwrap();
     assert!(r.full);
     assert_eq!((r.files, r.parsed, r.symbols), (3, 2, 2));
     assert_eq!(names(&p, "src/a.ts").unwrap(), ["a"]);
     assert_eq!(names(&p, "src/b.tsx").unwrap(), ["B"]);
-    assert_eq!(names(&p, "README.md"), None);
+    assert_eq!(names(&p, "notes.txt"), None);
 }
 
 #[test]
@@ -284,7 +284,7 @@ fn symbols_command_prints_stored_symbols() {
         &d.join("src/a.ts"),
         "export function hello(name: string): string { return name; }\n",
     );
-    write(&d.join("notes.md"), "x");
+    write(&d.join("notes.txt"), "x");
     caldec(d, &["index"]);
 
     let (ok, out, _) = caldec(&d.join("src"), &["symbols", "a.ts"]);
@@ -294,7 +294,7 @@ fn symbols_command_prints_stored_symbols() {
         "fn\thello\tx\t1-1\t0-60\tfunction hello(name: string): string\n"
     );
 
-    let (ok, _, err) = caldec(d, &["symbols", "notes.md"]);
+    let (ok, _, err) = caldec(d, &["symbols", "notes.txt"]);
     assert!(!ok && err.contains("not indexed"), "{err}");
 
     let outside = TempDir::new().unwrap();

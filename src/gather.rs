@@ -81,6 +81,7 @@ pub fn run(project: &Project, ix: &Index, word: &str, dir: &str, budget: usize) 
         let hits = hit_lines(lines, &word);
         match ix.facts.get(file) {
             None => drop(other.insert(file, hits.len())),
+            Some(_) if crate::lang::is_prose(file) => drop(other.insert(file, hits.len())),
             Some(_) if is_test(file) => drop(tests.insert(file, hits.len())),
             Some(parsed) => pieces.extend(pieces_of(file, &parsed.symbols, lines, &hits, &word)),
         }
@@ -186,6 +187,15 @@ pub fn run(project: &Project, ix: &Index, word: &str, dir: &str, budget: usize) 
 
 /// The files that mention a word, with their lines. Read on all cores.
 fn matching<'a>(project: &Project, files: &[&'a str], word: &str) -> BTreeMap<&'a str, Vec<String>> {
+    files_where(project, files, &|text: &str| mentions(text, word))
+}
+
+/// The files whose text passes `test`, with their lines. Read on all cores.
+pub(crate) fn files_where<'a>(
+    project: &Project,
+    files: &[&'a str],
+    test: &(dyn Fn(&str) -> bool + Sync),
+) -> BTreeMap<&'a str, Vec<String>> {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
     let chunk = files.len().div_ceil(threads).max(1);
     std::thread::scope(|scope| {
@@ -196,8 +206,7 @@ fn matching<'a>(project: &Project, files: &[&'a str], word: &str) -> BTreeMap<&'
                     let read = |f: &&'a str| {
                         let source = project.read_source(f).ok()??;
                         let text = String::from_utf8(source).ok()?;
-                        mentions(&text, word)
-                            .then(|| (*f, text.lines().map(str::to_string).collect()))
+                        test(&text).then(|| (*f, text.lines().map(str::to_string).collect()))
                     };
                     part.iter().filter_map(read).collect::<Vec<_>>()
                 })

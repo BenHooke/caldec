@@ -5,7 +5,7 @@ codebase's structure (symbols, imports, calls) so an agent can ask "where is
 X, who calls it, what does this file contain?" and get exact line ranges back
 in a fraction of the tokens that grepping and reading files would take.
 
-**Languages:** TypeScript, Rust and Python today, with more to come.
+**Languages:** TypeScript, Rust and Python, plus outlines of SQL, HTML and templates, CSS/SCSS, JSON/YAML/TOML and Markdown.
 
 **Note:** Caldec is currently built for Claude Code, an agent-agnostic MCP server is planned for the future.
 

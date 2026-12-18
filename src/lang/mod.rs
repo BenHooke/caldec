@@ -8,6 +8,7 @@ use anyhow::Result;
 use std::path::Path;
 use tree_sitter::Node;
 
+pub mod formats;
 pub mod python;
 pub mod rust;
 pub mod typescript;
@@ -23,10 +24,12 @@ pub enum Kind {
     Namespace,
     Method,
     Field,
+    /// A stylesheet rule, named after the class or id it styles.
+    Rule,
 }
 
 impl Kind {
-    const ALL: [Kind; 9] = [
+    const ALL: [Kind; 10] = [
         Kind::Function,
         Kind::Class,
         Kind::Interface,
@@ -36,6 +39,7 @@ impl Kind {
         Kind::Namespace,
         Kind::Method,
         Kind::Field,
+        Kind::Rule,
     ];
 
     /// Short, stable code used in the on-disk index.
@@ -50,6 +54,7 @@ impl Kind {
             Kind::Namespace => "ns",
             Kind::Method => "method",
             Kind::Field => "field",
+            Kind::Rule => "rule",
         }
     }
 
@@ -247,18 +252,65 @@ pub trait Adapter {
     fn export_keyword(&self) -> &'static str {
         "export "
     }
+    /// Prose (documentation): its sections are indexed, but a word search
+    /// lists it with the files that only mention the word, not as source.
+    fn is_prose(&self) -> bool {
+        false
+    }
+    /// A programming language: its symbols are used through imports and
+    /// calls. The formats around code (SQL, templates, stylesheets, config,
+    /// docs) aren't: theirs are used by being mentioned.
+    fn is_code(&self) -> bool {
+        true
+    }
 }
 
-static ADAPTERS: &[&(dyn Adapter + Sync)] =
-    &[&typescript::TypeScript, &rust::Rust, &python::Python];
+static ADAPTERS: &[&(dyn Adapter + Sync)] = &[
+    &typescript::TypeScript,
+    &rust::Rust,
+    &python::Python,
+    &formats::Sql,
+    &formats::Css,
+    &formats::Html,
+    &formats::Data,
+    &formats::Markdown,
+];
 
 /// The adapter for `path`, if any language handles it.
 pub fn adapter_for(path: &str) -> Option<&'static dyn Adapter> {
+    // Agent settings and instructions (Caldec's own among them), not the project.
+    if path.starts_with(".claude/") {
+        return None;
+    }
     let ext = Path::new(path).extension()?.to_str()?;
-    ADAPTERS
-        .iter()
-        .find(|a| a.extensions().contains(&ext))
-        .map(|a| *a as &dyn Adapter)
+    let adapter = ADAPTERS.iter().find(|a| a.extensions().contains(&ext)).map(|a| *a as &dyn Adapter)?;
+    // In hidden directories, the formats around code are tools' own state
+    // (`.sqlx/` query caches, `.next/` builds), except CI and editor setup.
+    if !adapter.is_code() && in_hidden_dir(path) {
+        return None;
+    }
+    Some(adapter)
+}
+
+/// Whether a mention of a name in `path` can be a use of it: not docs,
+/// tools' own state (`.sqlx/`, `.next/`), lock files or minified code.
+pub fn may_use_names(path: &str) -> bool {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    !is_prose(path)
+        && !in_hidden_dir(path)
+        && !file.contains(".min.")
+        && !file.ends_with(".lock")
+        && !file.contains("-lock.")
+        && !file.contains("shrinkwrap")
+}
+
+/// Hidden directories whose files are the project's own setup.
+const SETUP_DIRS: &[&str] = &[".github", ".gitlab", ".circleci", ".devcontainer", ".husky", ".storybook"];
+
+fn in_hidden_dir(path: &str) -> bool {
+    let mut dirs = path.split('/').collect::<Vec<_>>();
+    dirs.pop();
+    dirs.iter().any(|d| d.starts_with('.') && *d != "." && *d != ".." && !SETUP_DIRS.contains(d))
 }
 
 /// Sorted, deduplicated 1-based lines of every syntax error under `root`.
@@ -286,4 +338,15 @@ pub fn error_lines(root: Node) -> Vec<usize> {
 /// True if any adapter treats `path` as resolution configuration.
 pub fn is_config_file(path: &str) -> bool {
     ADAPTERS.iter().any(|a| a.is_config_file(path))
+}
+
+/// True if `path` is prose (Markdown), whose mentions aren't source to edit.
+pub fn is_prose(path: &str) -> bool {
+    adapter_for(path).is_some_and(|a| a.is_prose())
+}
+
+/// True if `path` is in one of the formats around code, whose symbols are
+/// used by being mentioned rather than imported or called.
+pub fn is_format(path: &str) -> bool {
+    adapter_for(path).is_some_and(|a| !a.is_code())
 }

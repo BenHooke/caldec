@@ -1,7 +1,7 @@
 ## Caldec: start with `caldec query`
 
-This project has a Caldec index of its TypeScript, Rust and Python code, and
-its SQL, templates, CSS and config. One query replaces a grep and the reads after it.
+This project has a Caldec index of its TypeScript, Rust and Python code. One
+query replaces a grep and the file reads that follow it.
 
 ```
 caldec query <<'TASK'           # a new task: paste it whole, as given. One map of
@@ -29,7 +29,7 @@ CAL
   gives (`sed -n 120,160p file`), never whole files.
 - Several at once: `caldec query A B src/c.ts`. To trace a flow, follow `calls`.
 - Adding a field like an existing one: `--sites Class.field` lists its every use.
-- Grep for comments, docs and string literals.
+- Grep for config, comments and docs: it answers from code.
 - `12-30` lines, `→` calls, `←N` used in N files; `path#Name` when a name is
   ambiguous. Never edit `.caldec/`.
 

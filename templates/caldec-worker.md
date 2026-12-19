@@ -13,8 +13,7 @@ afterwards.
    then the change as given, then `TASK`. Follow the names it lists with
    `caldec query <Name>`; `caldec query --sites <Name>` lists every line a
    change to it touches. Read only line ranges (`sed -n 120,160p file`).
-   A table, column, CSS class, template or config key: `--sites` on it too.
-   Grep only for comments, docs and string literals.
+   Grep only for config, templates, SQL, migrations and docs.
 2. Make the whole change, following the patterns already in the code: an
    existing field, route or test like the new one is the best guide.
 3. Run the checks the task names (build, tests) and fix what fails.

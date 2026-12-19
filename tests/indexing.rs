@@ -149,6 +149,22 @@ fn phase1_index_without_symbols_triggers_full_rebuild() {
 }
 
 #[test]
+fn an_index_from_before_the_formats_rebuilds_them() {
+    let (tmp, p) = project();
+    write(&tmp.path().join("a.ts"), "function a() {}");
+    write(&tmp.path().join("site.css"), ".card { color: red; }");
+    index::run(&p).unwrap();
+    // An index from version 10, which tracked site.css without parsing it:
+    // its hash is current, but it has no symbols.
+    p.write_internal("index/version", b"10").unwrap();
+    p.remove_internal("index/files/site.css.sym").unwrap();
+
+    let r = index::run(&p).unwrap();
+    assert!(r.full);
+    assert_eq!(names(&p, "site.css").unwrap(), ["card"]);
+}
+
+#[test]
 fn syntax_errors_produce_a_warning() {
     let (tmp, p) = project();
     write(

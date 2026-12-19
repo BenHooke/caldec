@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 
 const HEADER: &str = "caldec-sym 3";
 /// Bump when the stored format or extraction changes; forces a full re-parse.
-pub const INDEX_VERSION: &str = "10";
+pub const INDEX_VERSION: &str = "11";
 const VERSION_FILE: &str = "index/version";
 
 fn sym_path(source: &str) -> String {

@@ -50,19 +50,21 @@ If yours can't find `caldec`, symlink the binary onto your `PATH` instead:
 
 **Code changes.** Fresh Claude Code agents worked through the same sessions
 with and without Caldec: three features, or three bug reports, graded by
-hidden tests. With Caldec, Sonnet hands the work to a Haiku subagent and
-reviews it.
+hidden tests. Every task asks for tests with the change. With Caldec, Sonnet
+hands the work to a Haiku subagent and reviews it.
 
-| Repo | Language | Work | Sonnet | Haiku | Checks passed, Sonnet (without → with) |
+| Repo | Language | Work | Sonnet | Haiku* | Checks passed, Sonnet (without → with) |
 |---|---|---|---|---|---|
-| [healthchecks/healthchecks](https://github.com/healthchecks/healthchecks) (Django) | Python | features | **−58%** | +6% | 100% → 100% |
-| A Next.js + FastAPI app | Python | features | **−57%** | **−55%** | 99.1% → 100% |
-| A Rust + SvelteKit app | Rust | features | **−54%** | **−25%** | 100% → 100% |
-| A FastAPI + React app | Python | features | **−35%** | **−29%** | 100% → 100% |
-| healthchecks, with planted bugs | Python | bug fixes | **−21%** | +9% | 100% → 93.3% |
-| The FastAPI + React app, with a bug | TypeScript, Python | a front-end change, bug fixes | **−18%** | +18% | 100% → 100% |
-| **Features (average)** | | | **−51%** | **−26%** | 99.8% → 100% |
-| **All 6 (average)** | | | **−41%** | **−13%** | 99.9% → 98.9% |
+| A Next.js + FastAPI app | Python | features | **−79%** | **−55%** | 99.1% → 100% |
+| A Rust + SvelteKit app | Rust | features | **−76%** | **−25%** | 100% → 100% |
+| [healthchecks/healthchecks](https://github.com/healthchecks/healthchecks) (Django) | Python | features | **−53%** | +6% | 100% → 100% |
+| A FastAPI + React app | Python | features | **−27%** | **−29%** | 100% → 100% |
+| healthchecks, with planted bugs | Python | bug fixes | **−20%** | +9% | 100% → 96.0% |
+| The FastAPI + React app, with a bug | TypeScript, Python | a front-end change, bug fixes | **−11%** | +18% | 100% → 100% |
+| **Features (average)** | | | **−59%** | **−26%** | 99.8% → 100% |
+| **All 6 (average)** | | | **−44%** | **−13%** | 99.8% → 99.3% |
+
+\* Haiku: the December 17 runs, before the feature tasks asked for tests.
 
 Details, caveats and earlier results: [docs/past_benchmarks.md](docs/past_benchmarks.md).
 
@@ -99,7 +101,8 @@ See [`docs/benchmarking.md`](docs/benchmarking.md).
 
 **Status: early development.** Formats and commands may change without notice.
 Supported files: TypeScript (`.ts`, `.tsx`, `.mts`, `.cts`), Rust (`.rs`) and
-Python (`.py`, `.pyi`); files in other languages are tracked but not indexed.
+Python (`.py`, `.pyi`), plus outlines of SQL, HTML and templates, CSS/SCSS,
+JSON/YAML/TOML and Markdown; files in other languages are tracked but not indexed.
 Caldec leaves your code alone unless asked (`caldec apply` and `caldec rename`
 edit files when called): otherwise it writes only its own `.caldec/` folder
 and, on `caldec init`, the `AGENTS.md` section and

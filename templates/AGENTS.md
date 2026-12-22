@@ -18,10 +18,10 @@ caldec apply <<'CAL'            # edit lines by the numbers an answer showed, ma
 CAL
 ```
 
-- **Sonnet or Opus: delegate first**, before exploring: a code change, as
-  given, to the `caldec-worker` subagent, then run the checks and read only
-  the `git diff` hunks in doubt; a question to `caldec-scout`. Haiku or no
-  subagents: use the map.
+- **Sonnet or Opus: your first call is a subagent.** Every code change, bug
+  fixes too, goes to `caldec-worker` as given, before any query or read.
+  Then run the checks and read only the `git diff` hunks in doubt.
+  Questions go to `caldec-scout`. Haiku or no subagents: use the map.
 - Answers are short and complete: don't pipe them to `head`. Source in them is
   exact: edit from it, don't read those files again. `--code` adds a symbol's source.
 - **Query, then read.** Run queries on their own (no `cat` or `sed` in the

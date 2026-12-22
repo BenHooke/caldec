@@ -10,6 +10,32 @@ Compare results within one benchmark, not across them. Caldec changed between
 benchmarks, and so did Claude Code: a newer version changed how much agents
 read without Caldec, which moved the baselines.
 
+## December 21, 2026: Sonnet hands off every change
+
+Claude Code 2.1.346. `caldec init` now tells Sonnet and Opus that their first
+call is the `caldec-worker` subagent for every code change, bug fixes too,
+before any query or read of their own. Before, Sonnet often ran the task map
+itself and then did the work without handing it off, mostly on bug fixes.
+Same sessions as December 20 (every task asks for tests), Sonnet, 5 runs each
+way per session (60 runs), on one day. No runs were excluded.
+
+| Repo | Work | Sonnet, without → with | Change | Time | Checks passed (without → with) |
+|---|---|---|---|---|---|
+| A Next.js + FastAPI app | features | $0.588 → $0.118 | **−80%** | 1.45× | 99.1% → 93.9% |
+| A Rust + SvelteKit app | features | $0.463 → $0.099 | **−79%** | 1.78× | 100% → 95.7% |
+| A FastAPI + React app | features | $0.304 → $0.078 | **−74%** | 1.50× | 82.2% → 100% |
+| healthchecks (Django) | features | $0.237 → $0.091 | **−61%** | 2.32× | 100% → 100% |
+| healthchecks, with planted bugs | bug fixes | $0.118 → $0.057 | **−52%** | 1.43× | 100% → 100% |
+| The FastAPI + React app, with a bug | bug fixes | $0.109 → $0.083 | **−24%** | 1.52× | 100% → 100% |
+
+- Sonnet handed the work off in 28 of 30 runs (all but two on the FastAPI +
+  React bug).
+- Missed checks with Caldec: in 3 of 30 runs the subagent left out most of
+  one of the three changes (message pins on the Rust app; memory pins and
+  part of the greeting change on the Next.js app), and Sonnet passed on its
+  report without checking. Without Caldec, 2 of 30 runs missed checks; one
+  of them left out the FastAPI + React app's nearby search.
+
 ## December 20, 2026: every task asks for tests
 
 Claude Code 2.1.346, same Caldec setup as December 17. In later runs, Sonnet
@@ -17,8 +43,8 @@ without Caldec stopped writing tests and docs for the healthchecks features
 (3.4 test files a run on December 17, none later), while Caldec's Haiku
 worker kept writing them, so the two sides were no longer doing the same work.
 The feature tasks now end with "add tests for each change"; the bug tasks
-already asked for a regression test. Sonnet only, 5 runs each way per session
-(60 runs), all on one day.
+already asked for a regression test. 5 runs each way per session for Sonnet and
+for Haiku (120 runs), over two days.
 
 | Repo | Work | Sonnet, without → with | Change | Checks passed (without → with) |
 |---|---|---|---|---|
@@ -37,6 +63,24 @@ already asked for a regression test. Sonnet only, 5 runs each way per session
   $0.32, close to without Caldec).
 - The missed checks with Caldec were one run's two daylight-saving checks in
   the planted-bugs session, the same bug missed on December 17.
+
+Haiku, doing the work itself with Caldec:
+
+| Repo | Work | Haiku, without → with | Change | Checks passed (without → with) |
+|---|---|---|---|---|
+| A Next.js + FastAPI app | features | $0.389 → $0.216 | **−45%** | 96.5% → 97.4% |
+| A Rust + SvelteKit app | features | $0.053 → $0.096 | +81% | 100% → 100% |
+| healthchecks (Django) | features | $0.068 → $0.046 | **−32%** | 100% → 100% |
+| A FastAPI + React app | features | $0.049 → $0.049 | +2% | 100% → 100% |
+| healthchecks, with planted bugs | bug fixes | $0.025 → $0.027 | +8% | 92.0% → 96.0% |
+| The FastAPI + React app, with a bug | bug fixes | $0.017 → $0.021 | +26% | 95.6% → 91.1% |
+
+- Haiku's costs vary a lot from run to run. On December 17 the Rust app
+  came out at −25%, but that rested on one run without Caldec that cost
+  $0.12 against about $0.045 for the other four.
+- The costly Haiku runs with Caldec are the ones that make dozens of small
+  edits (up to 50) instead of writing whole files from the shell, which is
+  what Haiku without Caldec does on the Rust app.
 
 ## December 17, 2026: Haiku subagents
 

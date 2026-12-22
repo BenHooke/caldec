@@ -51,22 +51,22 @@ If yours can't find `caldec`, symlink the binary onto your `PATH` instead:
 **Code changes.** Fresh Claude Code agents worked through the same sessions
 with and without Caldec: three features, or three bug reports, graded by
 hidden tests. Every task asks for tests with the change. With Caldec, Sonnet
-hands the work to a Haiku subagent and reviews it.
+hands the work to a Haiku subagent and reviews it; sessions take 1.4–2.3×
+as long.
 
-| Repo | Language | Work | Sonnet | Haiku* | Checks passed, Sonnet (without → with) |
-|---|---|---|---|---|---|
-| A Next.js + FastAPI app | Python | features | **−79%** | **−55%** | 99.1% → 100% |
-| A Rust + SvelteKit app | Rust | features | **−76%** | **−25%** | 100% → 100% |
-| [healthchecks/healthchecks](https://github.com/healthchecks/healthchecks) (Django) | Python | features | **−53%** | +6% | 100% → 100% |
-| A FastAPI + React app | Python | features | **−27%** | **−29%** | 100% → 100% |
-| healthchecks, with planted bugs | Python | bug fixes | **−20%** | +9% | 100% → 96.0% |
-| The FastAPI + React app, with a bug | TypeScript, Python | a front-end change, bug fixes | **−11%** | +18% | 100% → 100% |
-| **Features (average)** | | | **−59%** | **−26%** | 99.8% → 100% |
-| **All 6 (average)** | | | **−44%** | **−13%** | 99.8% → 99.3% |
+| Repo | Language | Work | Cost, Sonnet | Checks passed (without → with) |
+|---|---|---|---|---|
+| A Next.js + FastAPI app | Python | features | **−80%** | 99.1% → 93.9% |
+| A Rust + SvelteKit app | Rust | features | **−79%** | 100% → 95.7% |
+| A FastAPI + React app | Python | features | **−74%** | 82.2% → 100% |
+| [healthchecks/healthchecks](https://github.com/healthchecks/healthchecks) (Django) | Python | features | **−61%** | 100% → 100% |
+| healthchecks, with planted bugs | Python | bug fixes | **−52%** | 100% → 100% |
+| The FastAPI + React app, with a bug | TypeScript, Python | a front-end change, bug fixes | **−24%** | 100% → 100% |
+| **Features (average)** | | | **−74%** | 95.3% → 97.4% |
+| **All 6 (average)** | | | **−62%** | 96.9% → 98.3% |
 
-\* Haiku: the December 17 runs, before the feature tasks asked for tests.
-
-Details, caveats and earlier results: [docs/past_benchmarks.md](docs/past_benchmarks.md).
+Haiku working alone, details, caveats and earlier results:
+[docs/past_benchmarks.md](docs/past_benchmarks.md).
 
 ## Try it
 

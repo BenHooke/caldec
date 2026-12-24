@@ -2130,6 +2130,11 @@ fn language(file: &str) -> Option<&'static str> {
         "ts" | "tsx" | "mts" | "cts" => "TypeScript",
         "js" | "jsx" | "mjs" | "cjs" => "JavaScript",
         "py" | "pyi" => "Python",
+        "java" => "Java",
+        "c" | "h" => "C",
+        "cc" | "cpp" | "cxx" | "c++" | "hh" | "hpp" | "hxx" | "h++" | "ipp" | "tpp" | "inl" => "C++",
+        "cs" => "C#",
+        "sh" | "bash" => "Shell",
         _ => return None,
     })
 }

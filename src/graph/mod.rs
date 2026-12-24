@@ -34,7 +34,7 @@ const GRAPH_FILE: &str = "index/graph";
 const HEADER: &str = "caldec-graph 1";
 /// Version of the resolver that produced the graph. When it changes, the graph
 /// is rebuilt from the stored facts (no re-parsing). Edge format: `HEADER`.
-const RESOLVER_VERSION: &str = "9";
+const RESOLVER_VERSION: &str = "10";
 const RESOLVER_VERSION_FILE: &str = "index/graph-version";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -207,10 +207,21 @@ pub fn update(
     // resolution looked at a changed path.
     // A quiet file (modified, same interface) is re-resolved itself, but what
     // its dependents read from it is unchanged.
+    // A file added to or removed from a directory changes its listing.
+    let listings: Vec<String> = changes
+        .iter()
+        .flat_map(|c| match c {
+            Change::Added(p) | Change::Deleted(p) => vec![p.as_str()],
+            Change::Renamed { from, to } => vec![from.as_str(), to.as_str()],
+            Change::Modified(_) => vec![],
+        })
+        .map(|p| build::dir_key(p.rfind('/').map_or("", |i| &p[..i])))
+        .collect();
     let changed_keys: HashSet<&str> = changed
         .iter()
         .filter(|p| !quiet.contains(*p))
         .map(|p| build::dep_key(p))
+        .chain(listings.iter().map(String::as_str))
         .collect();
     let dependents = deps.dependents(&changed_keys);
     let targets: Vec<&str> = all

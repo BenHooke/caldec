@@ -371,12 +371,13 @@ fn block_end(text: &[String], n: usize) -> usize {
 /// Comment lines, and for Python the lines of docstrings.
 fn prose(file: &str, text: &[String]) -> BTreeSet<usize> {
     let python = file.ends_with(".py") || file.ends_with(".pyi");
+    let hash = python || file.ends_with(".sh") || file.ends_with(".bash");
     let mut inside = false;
     let mut out = BTreeSet::new();
     for (i, l) in text.iter().enumerate() {
         let l = l.trim();
         let quotes = if python { l.matches("\"\"\"").count() } else { 0 };
-        let comment = if python {
+        let comment = if hash {
             l.starts_with('#')
         } else {
             ["//", "/*", "* ", "*/"].iter().any(|c| l.starts_with(c))
@@ -392,7 +393,7 @@ fn prose(file: &str, text: &[String]) -> BTreeSet<usize> {
 /// An import statement, or a line of names inside a longer one.
 fn is_import(line: &str) -> bool {
     let l = line.trim();
-    ["import ", "from ", "use ", "pub use ", "export {", "export * ", "} from "]
+    ["import ", "from ", "use ", "pub use ", "export {", "export * ", "} from ", "#include ", "using ", "source ", ". "]
         .iter()
         .any(|p| l.starts_with(p))
         || l.trim_end_matches(',')
@@ -403,9 +404,14 @@ fn is_import(line: &str) -> bool {
 
 pub(crate) fn is_test(file: &str) -> bool {
     let name = file.rsplit('/').next().unwrap_or(file);
+    let stem = name.split('.').next().unwrap_or(name);
     file.split('/').any(|d| matches!(d, "tests" | "test" | "__tests__" | "e2e"))
         || name.starts_with("test_")
         || [".test.", ".spec.", "_test."].iter().any(|t| name.contains(t))
+        // JUnit and .NET conventions: `UserServiceTest.java`, `UserTests.cs`,
+        // and test projects such as `Acme.Tests/`.
+        || ((stem.ends_with("Test") || stem.ends_with("Tests")) && stem.len() > 5 && (name.ends_with(".java") || name.ends_with(".cs")))
+        || file.split('/').any(|d| d.ends_with(".Tests") || d.ends_with(".Test"))
 }
 
 /// Runs of shown lines; gaps of blank lines, or of a single line, are filled.

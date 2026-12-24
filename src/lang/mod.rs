@@ -8,9 +8,13 @@ use anyhow::Result;
 use std::path::Path;
 use tree_sitter::Node;
 
+pub mod c;
+pub mod csharp;
 pub mod formats;
+pub mod java;
 pub mod python;
 pub mod rust;
+pub mod shell;
 pub mod typescript;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,6 +197,10 @@ impl Parsed {
 pub enum Resolved {
     /// A tracked file in this project (project-relative path).
     File(String),
+    /// Several tracked files that make up one module: a Java package or a
+    /// C# namespace. Only a glob (`*`) or names found in one of them import
+    /// from it, and only the files actually used get import edges.
+    Files(Vec<String>),
     /// An external package, by package name (`react`, `@nestjs/common`).
     Package(String),
     /// Couldn't be resolved: missing file, path alias, outside the project.
@@ -215,6 +223,17 @@ pub trait ProjectFiles {
     /// packages are directories without an `__init__.py`).
     fn is_dir(&self, _dir: &str) -> bool {
         false
+    }
+    /// Tracked files directly in `dir` (not in its subdirectories), sorted.
+    /// Recorded as a dependency on the directory: adding or removing a file
+    /// in it re-resolves the caller.
+    fn files_in(&self, _dir: &str) -> Vec<String> {
+        Vec::new()
+    }
+    /// Directories whose last component is `name`, sorted. Like `named`,
+    /// not recorded as a dependency.
+    fn dirs_named(&self, _name: &str) -> Vec<String> {
+        Vec::new()
     }
 }
 
@@ -267,8 +286,13 @@ pub trait Adapter {
 
 static ADAPTERS: &[&(dyn Adapter + Sync)] = &[
     &typescript::TypeScript,
+    &typescript::JavaScript,
     &rust::Rust,
     &python::Python,
+    &shell::Shell,
+    &java::Java,
+    &c::C,
+    &csharp::CSharp,
     &formats::Sql,
     &formats::Css,
     &formats::Html,

@@ -7,7 +7,7 @@ description: Full reference for the `caldec` CLI (query, rename, apply). AGENTS.
 # Caldec
 
 Caldec keeps a structural index of this project in `.caldec/`: every
-TypeScript, Rust and Python file's symbols, its imports, and the call graph,
+code file's symbols, its imports, and the call graph,
 plus the outline of the files around the code (SQL, templates, CSS, config,
 Markdown). `caldec query`
 prints that index in a compact, line-oriented form. A whole-project overview
@@ -145,8 +145,17 @@ calls (1): UserRepo.load
 
 ## Limits
 
-- **Code: TypeScript, Rust and Python.** JavaScript and other languages
-  aren't indexed, so querying such a file gives `not indexed`.
+- **Code:** TypeScript, JavaScript, Python, Rust, Java, C#, C, C++ and shell
+  scripts. Other languages aren't indexed: querying such a file gives `not
+  indexed`.
+- **Calls are matched by name and declared type**, not by a type checker:
+  in Java, C# and C++ a call on a variable, parameter or field resolves
+  through its declared type (`var x = new T()` too), not through inference.
+  C# namespaces are mapped to directories by name (`Acme.Data` → `Acme/Data/`,
+  `Acme.Data/` or `Data/`). C and C++ includes are found beside the file or
+  by path suffix (no `-I` flags are read); a call goes to the definition in
+  the header's matching source file when there is one. Macros aren't
+  expanded, so code built from them may be missed.
 - **Around the code, outlines only:** SQL (`.sql`: tables, `table.column`,
   views, indexes, functions, types, from `CREATE` and `ALTER TABLE`); HTML
   and Jinja/Django/Twig/Nunjucks templates (`{% block %}`, `{% macro %}`,

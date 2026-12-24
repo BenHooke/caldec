@@ -179,8 +179,12 @@ impl<'a> TsResolver<'a> {
             return hit.clone();
         }
         let here = join(dir, CONFIG_NAME);
+        // A JavaScript project's jsconfig.json takes the same options.
+        let js = join(dir, "jsconfig.json");
         let found = if self.files.exists(&here) {
             self.load(&here, 0)
+        } else if self.files.exists(&js) {
+            self.load(&js, 0)
         } else if dir.is_empty() {
             None
         } else {
@@ -468,13 +472,13 @@ fn candidates(base: &str) -> Vec<String> {
             }
         }
         out.extend(
-            [".ts", ".tsx", ".d.ts"]
+            [".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mjs", ".cjs"]
                 .iter()
                 .map(|ext| format!("{base}{ext}")),
         );
     }
     out.extend(
-        ["index.ts", "index.tsx", "index.d.ts"]
+        ["index.ts", "index.tsx", "index.d.ts", "index.js", "index.jsx", "index.mjs"]
             .iter()
             .map(|f| join(base, f)),
     );

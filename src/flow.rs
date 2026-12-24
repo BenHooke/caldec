@@ -52,7 +52,7 @@ pub fn type_usage<'a>(ix: &'a Index, file: &str, s: &Symbol) -> TypeUsage<'a> {
             };
             match o.kind {
                 Kind::Field => {
-                    if crate::types::of_field(&o.signature).iter().any(|n| n == short) {
+                    if crate::types::of_field(&o.signature, lang).iter().any(|n| n == short) {
                         usage.held.push(entry());
                     }
                 }

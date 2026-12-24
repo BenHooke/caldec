@@ -5,7 +5,7 @@ codebase's structure (symbols, imports, calls) so an agent can ask "where is
 X, who calls it, what does this file contain?" and get exact line ranges back
 in a fraction of the tokens that grepping and reading files would take.
 
-**Languages:** TypeScript, Rust and Python, plus outlines of SQL, HTML and templates, CSS/SCSS, JSON/YAML/TOML and Markdown.
+**Languages:** TypeScript, JavaScript, Python, Rust, Java, C#, C, C++ and shell scripts, plus outlines of SQL, HTML and templates, CSS/SCSS, JSON/YAML/TOML and Markdown.
 
 **Note:** Caldec is currently built for Claude Code, an agent-agnostic MCP server is planned for the future.
 
@@ -104,8 +104,10 @@ See [`docs/benchmarking.md`](docs/benchmarking.md).
 ---
 
 **Status: early development.** Formats and commands may change without notice.
-Supported files: TypeScript (`.ts`, `.tsx`, `.mts`, `.cts`), Rust (`.rs`) and
-Python (`.py`, `.pyi`), plus outlines of SQL, HTML and templates, CSS/SCSS,
+Supported files: TypeScript (`.ts`, `.tsx`, `.mts`, `.cts`), JavaScript (`.js`,
+`.jsx`, `.mjs`, `.cjs`), Python (`.py`, `.pyi`), Rust (`.rs`), Java (`.java`),
+C# (`.cs`), C and C++ (`.c`, `.h`, `.cc`, `.cpp`, `.hpp` and the like) and shell
+scripts (`.sh`, `.bash`), plus outlines of SQL, HTML and templates, CSS/SCSS,
 JSON/YAML/TOML and Markdown; files in other languages are tracked but not indexed.
 Caldec leaves your code alone unless asked (`caldec apply` and `caldec rename`
 edit files when called): otherwise it writes only its own `.caldec/` folder

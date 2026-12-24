@@ -1,8 +1,10 @@
-//! TypeScript / TSX adapter.
+//! TypeScript / TSX and JavaScript / JSX adapters.
 //!
 //! Extracts top-level declarations (including `export`ed and `declare`d ones),
-//! class and interface members, imports and re-exports, the default export,
-//! and call sites (attributed to the enclosing symbol).
+//! class and interface members, imports and re-exports (CommonJS `require`
+//! and `module.exports` too), the default export, and call sites (attributed
+//! to the enclosing symbol). JavaScript is parsed with its own grammar; its
+//! syntax tree uses the same node kinds, so one extractor serves both.
 
 mod resolve;
 
@@ -34,8 +36,56 @@ impl Adapter for TypeScript {
         } else {
             tree_sitter_typescript::LANGUAGE_TYPESCRIPT
         };
+        parse_with(language.into(), source)
+    }
+
+    fn is_config_file(&self, path: &str) -> bool {
+        is_config(path)
+    }
+
+    fn resolver<'a>(&self, files: &'a dyn ProjectFiles) -> Box<dyn ImportResolver + 'a> {
+        Box::new(resolve::TsResolver::new(files))
+    }
+}
+
+/// JavaScript and JSX, resolved like TypeScript (`jsconfig.json` too).
+pub struct JavaScript;
+
+impl Adapter for JavaScript {
+    fn name(&self) -> &'static str {
+        "javascript"
+    }
+
+    fn extensions(&self) -> &'static [&'static str] {
+        &["js", "jsx", "mjs", "cjs"]
+    }
+
+    fn parse(&self, _path: &str, source: &[u8]) -> Result<Parsed> {
+        parse_with(tree_sitter_javascript::LANGUAGE.into(), source)
+    }
+
+    fn is_config_file(&self, path: &str) -> bool {
+        is_config(path)
+    }
+
+    fn resolver<'a>(&self, files: &'a dyn ProjectFiles) -> Box<dyn ImportResolver + 'a> {
+        Box::new(resolve::TsResolver::new(files))
+    }
+}
+
+/// package.json (workspace package names and `exports`) and the compiler
+/// configs (paths, baseUrl) steer resolution.
+fn is_config(path: &str) -> bool {
+    matches!(
+        path.rsplit('/').next(),
+        Some("tsconfig.json" | "jsconfig.json" | "package.json")
+    )
+}
+
+fn parse_with(language: tree_sitter::Language, source: &[u8]) -> Result<Parsed> {
+    {
         let mut parser = Parser::new();
-        parser.set_language(&language.into())?;
+        parser.set_language(&language)?;
         let tree = parser
             .parse(source, None)
             .context("tree-sitter returned no tree")?;
@@ -70,18 +120,6 @@ impl Adapter for TypeScript {
             default_export: ex.default_export,
             error_lines: super::error_lines(root),
         })
-    }
-
-    fn is_config_file(&self, path: &str) -> bool {
-        // package.json: workspace packages (names, `exports`) steer resolution.
-        matches!(
-            path.rsplit('/').next(),
-            Some("tsconfig.json" | "package.json")
-        )
-    }
-
-    fn resolver<'a>(&self, files: &'a dyn ProjectFiles) -> Box<dyn ImportResolver + 'a> {
-        Box::new(resolve::TsResolver::new(files))
     }
 }
 
@@ -135,6 +173,7 @@ impl<'s> Extractor<'s> {
             "enum_declaration" => self.declaration(node, Kind::Enum, export),
             "internal_module" | "module" => self.declaration(node, Kind::Namespace, export),
             "lexical_declaration" | "variable_declaration" => self.variables(node, export),
+            "assignment_expression" => self.commonjs_export(node),
             // Anonymous `export default` values.
             "function_expression" | "arrow_function" | "generator_function"
                 if matches!(export, Export::Yes(_)) =>
@@ -302,6 +341,9 @@ impl<'s> Extractor<'s> {
             let Some(name) = decl.child_by_field_name("name") else {
                 continue;
             };
+            if self.require(node, decl, name) {
+                continue;
+            }
             if name.kind() != "identifier" {
                 self.destructured(node, decl, name, &keyword, export);
                 continue;
@@ -373,6 +415,169 @@ impl<'s> Extractor<'s> {
         }
     }
 
+    /// `const x = require('m')` (the module object, like `import * as x`),
+    /// `const { a, b: c } = require('m')` and `const f = require('m').f`:
+    /// imports, not variables. False if the declarator isn't one.
+    fn require(&mut self, stmt: Node, decl: Node, name: Node) -> bool {
+        let Some(mut value) = decl.child_by_field_name("value") else {
+            return false;
+        };
+        let mut picked = None;
+        if value.kind() == "member_expression"
+            && let (Some(obj), Some(prop)) = (
+                value.child_by_field_name("object"),
+                value.child_by_field_name("property"),
+            )
+        {
+            picked = Some(self.text(prop));
+            value = obj;
+        }
+        let Some(source) = self.required(value) else {
+            return false;
+        };
+        let names = match (name.kind(), picked) {
+            ("identifier", Some(p)) => vec![import_name(&p, &self.text(name))],
+            ("identifier", None) => vec![import_name("*", &self.text(name))],
+            ("object_pattern", None) => {
+                let mut out = Vec::new();
+                for part in name.named_children(&mut name.walk()) {
+                    match part.kind() {
+                        "shorthand_property_identifier_pattern" => {
+                            out.push(import_name(&self.text(part), &self.text(part)))
+                        }
+                        "pair_pattern" => {
+                            let key = part.child_by_field_name("key");
+                            let val = part.child_by_field_name("value");
+                            if let (Some(k), Some(v)) = (key, val)
+                                && v.kind() == "identifier"
+                            {
+                                out.push(import_name(&self.text(k), &self.text(v)));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                out
+            }
+            _ => return false,
+        };
+        self.imports.push(Import {
+            line: stmt.start_position().row + 1,
+            source,
+            names,
+            reexport: false,
+            type_only: false,
+        });
+        true
+    }
+
+    /// The module of a `require('m')` call with a plain string.
+    fn required(&self, call: Node) -> Option<String> {
+        if call.kind() != "call_expression" {
+            return None;
+        }
+        let func = call.child_by_field_name("function")?;
+        let arg = call.child_by_field_name("arguments")?.named_child(0)?;
+        (self.text(func) == "require" && arg.kind() == "string").then(|| string_value(arg, self.src))
+    }
+
+    /// CommonJS exports: `module.exports = name | { a, b: c } | function`,
+    /// `exports.a = …` and `module.exports.a = …`.
+    fn commonjs_export(&mut self, node: Node) {
+        let (Some(left), Some(right)) = (
+            node.child_by_field_name("left"),
+            node.child_by_field_name("right"),
+        ) else {
+            return;
+        };
+        let target = self.text(left);
+        let named = target
+            .strip_prefix("module.exports.")
+            .or_else(|| target.strip_prefix("exports."))
+            .filter(|n| !n.contains('.'));
+        if target == "module.exports" {
+            match right.kind() {
+                "identifier" => {
+                    let name = self.text(right);
+                    self.export_list.insert(name.clone());
+                    self.default_export = Some(name);
+                }
+                "object" => {
+                    for part in right.named_children(&mut right.walk()) {
+                        match part.kind() {
+                            "shorthand_property_identifier" => {
+                                self.export_list.insert(self.text(part));
+                            }
+                            "pair" => {
+                                let key = part.child_by_field_name("key");
+                                let val = part.child_by_field_name("value");
+                                if let (Some(k), Some(v)) = (key, val) {
+                                    self.export_value(node, &self.text(k), v);
+                                }
+                            }
+                            "method_definition" => {
+                                if let Some(k) = part.child_by_field_name("name") {
+                                    self.export_value(node, &self.text(k), part);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                "function_expression" | "arrow_function" | "class" | "generator_function" => {
+                    let name = right
+                        .child_by_field_name("name")
+                        .map_or_else(|| "default".to_string(), |n| self.text(n));
+                    self.export_value(node, &name, right);
+                    self.default_export = Some(name);
+                }
+                _ => {}
+            }
+        } else if let Some(name) = named {
+            self.export_value(node, name, right);
+        }
+    }
+
+    /// `name` exported with `value`: an alias for a local name, or a symbol.
+    fn export_value(&mut self, stmt: Node, name: &str, value: Node) {
+        let span = stmt.parent().filter(|p| p.kind() == "expression_statement").unwrap_or(stmt);
+        match value.kind() {
+            "identifier" => {
+                let local = self.text(value);
+                self.export_list.insert(local.clone());
+                if local != name {
+                    self.export_aliases.push(ExportAlias {
+                        local,
+                        exported: name.to_string(),
+                    });
+                }
+            }
+            "function_expression" | "arrow_function" | "generator_function" | "method_definition" => {
+                let body = value.child_by_field_name("body");
+                let end = body.map_or(value.end_byte(), |b| b.start_byte());
+                self.own_body(body, name);
+                let sig = format!("{name} = {}", self.slice(value.start_byte(), end));
+                let sig = if value.kind() == "method_definition" {
+                    self.slice(value.start_byte(), end)
+                } else {
+                    sig
+                };
+                self.push(span, span, Kind::Function, name.to_string(), Export::Yes(stmt), sig);
+            }
+            "class" => {
+                let end = value
+                    .child_by_field_name("body")
+                    .map_or(value.end_byte(), |b| b.start_byte());
+                let sig = self.slice(value.start_byte(), end);
+                self.push(span, span, Kind::Class, name.to_string(), Export::Yes(stmt), sig);
+            }
+            _ => {
+                let sig = self.slice(stmt.start_byte(), value.start_byte());
+                self.push(span, span, Kind::Variable, name.to_string(), Export::Yes(stmt), sig);
+            }
+        }
+    }
+
     /// Members of a class or interface, qualified as `Container.member`.
     fn members(&mut self, container: Node) {
         let Some(body) = container.child_by_field_name("body") else {
@@ -397,14 +602,20 @@ impl<'s> Extractor<'s> {
                 "method_definition" | "method_signature" | "abstract_method_signature" => {
                     Kind::Method
                 }
-                "public_field_definition" | "property_signature" => Kind::Field,
+                "public_field_definition" | "property_signature" | "field_definition" => {
+                    Kind::Field
+                }
                 _ => {
                     decorators.clear();
                     first_decorator = None;
                     continue;
                 }
             };
-            let Some(name) = member.child_by_field_name("name") else {
+            // JavaScript's `field_definition` calls its name `property`.
+            let Some(name) = member
+                .child_by_field_name("name")
+                .or_else(|| member.child_by_field_name("property"))
+            else {
                 continue;
             };
             let end = match kind {
@@ -423,7 +634,7 @@ impl<'s> Extractor<'s> {
                 _ => member.child_by_field_name("value"),
             };
             self.own_body(owned, &qualified);
-            if member.kind() == "public_field_definition"
+            if matches!(member.kind(), "public_field_definition" | "field_definition")
                 && let Some(ty) = self.field_type(member)
             {
                 self.member_types.push(MemberType {

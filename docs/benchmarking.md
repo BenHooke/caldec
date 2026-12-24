@@ -8,7 +8,7 @@ compared. A benchmark spends real tokens: start small (step 5).
 
 - Caldec built and on your `PATH` (see the README).
 - [Claude Code](https://docs.claude.com/en/docs/claude-code) and `jq`.
-- A project in a supported language (TypeScript, Rust, Python), in git.
+- A project in a supported language (TypeScript, JavaScript, Python, Rust, Java, C#, C, C++ or shell), in git.
 
 ## 1. Make two copies of your project
 

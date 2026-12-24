@@ -50,7 +50,10 @@ fn adapter_selection_by_extension() {
         assert_eq!(adapter_for(p).map(|a| a.name()), Some("typescript"), "{p}");
     }
     assert_eq!(adapter_for("src/main.rs").map(|a| a.name()), Some("rust"));
-    for p in ["a.js", "README", "ts", "a.ts.bak", "a.rs.orig"] {
+    for p in ["a.js", "a.jsx", "a.mjs", "a.cjs"] {
+        assert_eq!(adapter_for(p).map(|a| a.name()), Some("javascript"), "{p}");
+    }
+    for p in ["README", "ts", "a.ts.bak", "a.rs.orig"] {
         assert!(adapter_for(p).is_none(), "{p}");
     }
 }

@@ -8,7 +8,7 @@ use crate::state::FileState;
 use crate::symbols;
 use anyhow::Result;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::rc::Rc;
 
@@ -57,6 +57,7 @@ pub fn compute(project: &Project, files: &FileState, targets: &[&str]) -> Result
         project,
         files,
         seen: RefCell::default(),
+        recorders: RefCell::default(),
         configs: RefCell::default(),
     };
     let mut resolvers: HashMap<&'static str, Box<dyn ImportResolver + '_>> = HashMap::new();
@@ -71,6 +72,10 @@ pub fn compute(project: &Project, files: &FileState, targets: &[&str]) -> Result
         tracked: &tracked,
         resolvers,
         cache: RefCell::default(),
+        resolved: RefCell::default(),
+        exports: RefCell::default(),
+        exportable: RefCell::default(),
+        replayed: RefCell::default(),
         load_error: RefCell::default(),
         imports: BTreeMap::new(),
         refs: BTreeMap::new(),
@@ -81,6 +86,7 @@ pub fn compute(project: &Project, files: &FileState, targets: &[&str]) -> Result
     let mut per_file = BTreeMap::new();
     for &path in targets {
         tracked.take_seen();
+        b.replayed.borrow_mut().clear();
         let before = b.unresolved;
         if let Some(parsed) = b.facts(path) {
             b.file(path, &parsed);
@@ -111,6 +117,7 @@ pub fn unresolved_imports(project: &Project, files: &FileState, path: &str) -> R
         project,
         files,
         seen: RefCell::default(),
+        recorders: RefCell::default(),
         configs: RefCell::default(),
     };
     let Some(adapter) = adapter_for(path) else {
@@ -135,6 +142,8 @@ struct TrackedFiles<'a> {
     files: &'a FileState,
     /// Paths looked at since the last `take_seen`.
     seen: RefCell<BTreeSet<String>>,
+    /// Open recordings (see `Builder::noting`): each also gets every path.
+    recorders: RefCell<Vec<BTreeSet<String>>>,
     configs: RefCell<BTreeSet<String>>,
 }
 
@@ -143,6 +152,11 @@ impl TrackedFiles<'_> {
         let mut seen = self.seen.borrow_mut();
         if !seen.contains(path) {
             seen.insert(path.to_string());
+        }
+        for r in self.recorders.borrow_mut().iter_mut() {
+            if !r.contains(path) {
+                r.insert(path.to_string());
+            }
         }
     }
 
@@ -187,6 +201,37 @@ impl ProjectFiles for TrackedFiles<'_> {
             .cloned()
             .collect()
     }
+
+    fn dirs_named(&self, name: &str) -> Vec<String> {
+        let mut out = BTreeSet::new();
+        for path in self.files.keys() {
+            let mut end = 0;
+            for comp in path.split('/').collect::<Vec<_>>().iter().rev().skip(1).rev() {
+                end += comp.len();
+                if *comp == name {
+                    out.insert(path[..end].to_string());
+                }
+                end += 1;
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    fn files_in(&self, dir: &str) -> Vec<String> {
+        let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
+        self.note(&dir_key(dir));
+        self.files
+            .range(prefix.clone()..)
+            .take_while(|(p, _)| p.starts_with(&prefix))
+            .filter(|(p, _)| !p[prefix.len()..].contains('/'))
+            .map(|(p, _)| p.clone())
+            .collect()
+    }
+}
+
+/// The dependency key of a directory's listing (`src/a/`; `/` for the root).
+pub fn dir_key(dir: &str) -> String {
+    format!("{dir}/")
 }
 
 /// What a local name refers to after resolving imports.
@@ -195,12 +240,26 @@ enum Binding {
     Namespace(String),
 }
 
+type Memo<T> = (T, Rc<BTreeSet<String>>);
+type Found = Option<(String, String)>;
+type Names = Option<Rc<HashSet<String>>>;
+
 struct Builder<'a> {
     tracked: &'a TrackedFiles<'a>,
     /// One resolver per adapter, by adapter name.
     resolvers: HashMap<&'static str, Box<dyn ImportResolver + 'a>>,
     /// Facts loaded so far (`None`: not a tracked file with an adapter, or not indexed).
     cache: RefCell<HashMap<String, Option<Rc<Parsed>>>>,
+    /// Memoized resolver answers and export lookups, each with the paths it
+    /// looked at: a hit records them again for the file being built.
+    resolved: RefCell<HashMap<(String, String), Memo<Resolved>>>,
+    exports: RefCell<HashMap<(String, String, usize), Memo<Found>>>,
+    /// Per file with re-exports: every name it could export, through all of
+    /// them (`None`: too many files to bother). Rules out misses quickly.
+    exportable: RefCell<HashMap<String, Memo<Names>>>,
+    /// Memos whose paths are already recorded for the file being built (by
+    /// address of their note set): each is replayed once per file.
+    replayed: RefCell<HashSet<usize>>,
     /// The first error from loading facts, reported after the run.
     load_error: RefCell<Option<anyhow::Error>>,
     /// (from, to) → imported names, in order of appearance
@@ -241,6 +300,9 @@ impl<'a> Builder<'a> {
         let mut bindings: HashMap<&str, Binding> = HashMap::new();
         // Modules whose every name is in scope (`use a::*`).
         let mut globs: Vec<String> = Vec::new();
+        // Files of multi-file modules in scope (a Java package): they get an
+        // import edge only once a name of theirs is used.
+        let mut lazy: BTreeSet<String> = BTreeSet::new();
 
         for (i, imp) in parsed.imports.iter().enumerate() {
             // Re-exporting names it also imports (Python's `__init__.py`)
@@ -255,6 +317,30 @@ impl<'a> Builder<'a> {
             let names: Vec<String> = imp.names.iter().map(|n| n.imported.clone()).collect();
             let target = match self.resolve(path, &imp.source) {
                 Resolved::File(t) => t,
+                Resolved::Files(files) => {
+                    for n in &imp.names {
+                        if n.imported == "*" && n.local == "*" {
+                            for f in &files {
+                                if f != path && !globs.contains(f) {
+                                    globs.push(f.clone());
+                                    lazy.insert(f.clone());
+                                }
+                            }
+                            continue;
+                        }
+                        let hit = files.iter().find_map(|f| self.resolve_export(f, &n.imported, 0));
+                        if let Some((file, sym)) = hit {
+                            self.refs
+                                .entry((path.to_string(), symbol_id(&file, &sym)))
+                                .or_insert(imp.line);
+                            self.add_import(path, file.clone(), vec![n.imported.clone()]);
+                            if !imp.reexport {
+                                bindings.insert(&n.local, Binding::Symbol(file, sym));
+                            }
+                        }
+                    }
+                    continue;
+                }
                 Resolved::Package(p) => {
                     self.add_import(path, format!("pkg:{p}"), names);
                     continue;
@@ -307,6 +393,10 @@ impl<'a> Builder<'a> {
 
         for call in &parsed.calls {
             if let Some((file, sym)) = self.resolve_call(path, parsed, call, &bindings, &globs) {
+                if lazy.contains(&file) {
+                    let top = sym.split('.').next().unwrap_or(&sym).to_string();
+                    self.add_import(path, file.clone(), vec![top]);
+                }
                 let from = call
                     .caller
                     .as_ref()
@@ -332,9 +422,40 @@ impl<'a> Builder<'a> {
     }
 
     fn resolve(&self, from: &str, specifier: &str) -> Resolved {
-        adapter_for(from)
-            .and_then(|a| self.resolvers.get(a.name()))
-            .map_or(Resolved::Unresolved, |r| r.resolve(from, specifier))
+        let key = (from.to_string(), specifier.to_string());
+        if let Some(hit) = self.replay(self.resolved.borrow().get(&key)) {
+            return hit;
+        }
+        let memo = self.noting(|| {
+            adapter_for(from)
+                .and_then(|a| self.resolvers.get(a.name()))
+                .map_or(Resolved::Unresolved, |r| r.resolve(from, specifier))
+        });
+        self.resolved.borrow_mut().insert(key, memo.clone());
+        memo.0
+    }
+
+    /// Runs `f`, returning its result with the paths it looked at (which
+    /// stay recorded for the file being built).
+    fn noting<T>(&self, f: impl FnOnce() -> T) -> Memo<T> {
+        self.tracked.recorders.borrow_mut().push(BTreeSet::new());
+        // Inside, every memo replays in full: these notes must be complete.
+        let replayed = self.replayed.take();
+        let out = f();
+        self.replayed.borrow_mut().extend(replayed);
+        let notes = self.tracked.recorders.borrow_mut().pop().unwrap_or_default();
+        (out, Rc::new(notes))
+    }
+
+    /// A memoized result, its paths recorded again.
+    fn replay<T: Clone>(&self, memo: Option<&Memo<T>>) -> Option<T> {
+        let (value, notes) = memo?;
+        if self.replayed.borrow_mut().insert(Rc::as_ptr(notes) as usize) {
+            for n in notes.iter() {
+                self.tracked.note(n);
+            }
+        }
+        Some(value.clone())
     }
 
     /// The file of the module at `path`, for languages with module paths.
@@ -347,7 +468,85 @@ impl<'a> Builder<'a> {
     /// The symbol `name` exported by `file`, following local export aliases,
     /// imported bindings that are exported again, and re-exports.
     fn resolve_export(&self, file: &str, name: &str, depth: usize) -> Option<(String, String)> {
-        if depth > MAX_REEXPORT_DEPTH {
+        let key = (file.to_string(), name.to_string(), depth);
+        if let Some(hit) = self.replay(self.exports.borrow().get(&key)) {
+            return hit;
+        }
+        if name != "default" && !self.may_export(file, name) {
+            return None;
+        }
+        let memo = self.noting(|| self.resolve_export_in(file, name, depth, &mut HashSet::new()));
+        self.exports.borrow_mut().insert(key, memo.clone());
+        memo.0
+    }
+
+    /// False if `file` can't export `name` however its re-exports resolve.
+    fn may_export(&self, file: &str, name: &str) -> bool {
+        let Some(parsed) = self.facts(file) else {
+            return false;
+        };
+        if !parsed.imports.iter().any(|i| i.reexport) {
+            return true; // the direct check is as cheap
+        }
+        let cached = self.replay(self.exportable.borrow().get(file));
+        let names = match cached {
+            Some(names) => names,
+            None => {
+                let memo = self.noting(|| self.exportable_names(file));
+                self.exportable.borrow_mut().insert(file.to_string(), memo.clone());
+                memo.0
+            }
+        };
+        names.is_none_or(|n| n.contains(name))
+    }
+
+    /// Names `file` and the files it re-exports from (transitively) could
+    /// export: their exported symbols, export aliases and re-exported names.
+    fn exportable_names(&self, file: &str) -> Option<Rc<HashSet<String>>> {
+        const MAX_FILES: usize = 2_000;
+        let mut names = HashSet::new();
+        let mut visited: HashSet<String> = HashSet::from([file.to_string()]);
+        let mut queue = std::collections::VecDeque::from([(file.to_string(), 0)]);
+        while let Some((f, depth)) = queue.pop_front() {
+            let Some(parsed) = self.facts(&f) else {
+                continue;
+            };
+            names.extend(parsed.symbols.iter().filter(|s| s.exported).map(|s| s.name.clone()));
+            names.extend(parsed.export_aliases.iter().map(|a| a.exported.clone()));
+            for imp in parsed.imports.iter().filter(|i| i.reexport) {
+                names.extend(imp.names.iter().filter(|n| n.local != "*").map(|n| n.local.clone()));
+                if depth >= MAX_REEXPORT_DEPTH {
+                    continue;
+                }
+                let nexts = match self.resolve(&f, &imp.source) {
+                    Resolved::File(next) => vec![next],
+                    Resolved::Files(files) => files,
+                    _ => continue,
+                };
+                for next in nexts {
+                    if visited.insert(next.clone()) {
+                        if visited.len() > MAX_FILES {
+                            return None;
+                        }
+                        queue.push_back((next, depth + 1));
+                    }
+                }
+            }
+        }
+        Some(Rc::new(names))
+    }
+
+    /// `resolve_export`, searching each `(file, name)` once: C headers that
+    /// include each other re-export everything, and without this the search
+    /// would walk every include path up to the depth limit.
+    fn resolve_export_in(
+        &self,
+        file: &str,
+        name: &str,
+        depth: usize,
+        seen: &mut HashSet<(String, String)>,
+    ) -> Option<(String, String)> {
+        if depth > MAX_REEXPORT_DEPTH || !seen.insert((file.to_string(), name.to_string())) {
             return None;
         }
         let parsed = self.facts(file)?;
@@ -365,19 +564,24 @@ impl<'a> Builder<'a> {
             }
         }
         for imp in parsed.imports.iter().filter(|i| i.reexport) {
-            let Resolved::File(next) = self.resolve(file, &imp.source) else {
-                continue;
+            let nexts = match self.resolve(file, &imp.source) {
+                Resolved::File(next) => vec![next],
+                // A header's matching source file (C).
+                Resolved::Files(files) => files,
+                _ => continue,
             };
-            for n in &imp.names {
-                let hit = if n.imported == "*" && n.local == "*" {
-                    self.resolve_export(&next, name, depth + 1) // export * from
-                } else if n.local == name && n.imported != "*" {
-                    self.resolve_export(&next, &n.imported, depth + 1)
-                } else {
-                    None
-                };
-                if hit.is_some() {
-                    return hit;
+            for next in nexts.iter().filter(|n| *n != file) {
+                for n in &imp.names {
+                    let hit = if n.imported == "*" && n.local == "*" {
+                        self.resolve_export_in(next, name, depth + 1, seen) // export * from
+                    } else if n.local == name && n.imported != "*" {
+                        self.resolve_export_in(next, &n.imported, depth + 1, seen)
+                    } else {
+                        None
+                    };
+                    if hit.is_some() {
+                        return hit;
+                    }
                 }
             }
         }
@@ -431,7 +635,9 @@ impl<'a> Builder<'a> {
 
         let expr = call.callee.strip_prefix("new ").unwrap_or(&call.callee);
         if expr.contains("::") {
-            return self.resolve_path_call(path, expr, bindings, &named);
+            return self
+                .resolve_path_call(path, expr, bindings, &named)
+                .map(|hit| self.out_of_line(globs, hit));
         }
         let parts: Vec<&str> = expr.split('.').collect();
         match parts[..] {
@@ -448,14 +654,14 @@ impl<'a> Builder<'a> {
                 // Same class as the caller (or a base class): `C.method`
                 // calling `this.other()`.
                 let (class, _) = call.caller.as_deref()?.split_once('.')?;
-                self.find_member(path, class, member, 0)
+                self.find_member(path, class, member, 0).map(|hit| self.out_of_line(globs, hit))
             }
             [base, member] => match bindings.get(base) {
                 Some(Binding::Namespace(file)) => self.resolve_export(file, member, 0),
                 _ => {
                     // `Class.staticMethod()` on a local or imported class.
                     let (file, class) = named(base)?;
-                    self.find_member(&file, &class, member, 0)
+                    self.find_member(&file, &class, member, 0).map(|hit| self.out_of_line(globs, hit))
                 }
             },
             ["this", field, method] => {
@@ -464,10 +670,27 @@ impl<'a> Builder<'a> {
                 let member = format!("{class}.{field}");
                 let ty = parsed.member_types.iter().find(|m| m.member == member)?;
                 let (file, type_sym) = named(&ty.type_name)?;
-                self.find_member(&file, &type_sym, method, 0)
+                self.find_member(&file, &type_sym, method, 0).map(|hit| self.out_of_line(globs, hit))
             }
             _ => None,
         }
+    }
+
+    /// A member found in its class's file, or its definition elsewhere: C++
+    /// defines methods out of line (`void Repo::save() {}` in `repo.cpp`),
+    /// and the C adapter puts that source file among the globs ahead of its
+    /// header. The first glob file defining the same `Class.member` wins.
+    fn out_of_line(&self, globs: &[String], hit: (String, String)) -> (String, String) {
+        let (file, target) = &hit;
+        for g in globs {
+            if g == file {
+                break;
+            }
+            if self.facts(g).is_some_and(|p| p.symbols.iter().any(|s| &s.name == target)) {
+                return (g.clone(), target.clone());
+            }
+        }
+        hit
     }
 
     /// A `::` path call: `Type::new`, `module::f`, `crate::a::b::f`,

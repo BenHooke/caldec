@@ -3,7 +3,8 @@
 //! Level A: the type names in a function's parameters and return type, and
 //! in a field's declared type, read from the signature text the index
 //! already stores. There's no type checker: only types written in the source
-//! are seen (all of Rust, most TypeScript, annotated Python).
+//! are seen (all of Rust, most TypeScript, annotated Python, and the
+//! C-family languages, which write the type before the name).
 //!
 //! Level B (in `flow.rs`): per type, the functions that take it, return it,
 //! and the fields that hold it.
@@ -20,6 +21,8 @@ pub enum Lang {
     Rust,
     Python,
     TypeScript,
+    /// Java, C, C++, C#: `Type name`, the return type before the function.
+    CLike,
 }
 
 impl Lang {
@@ -27,6 +30,7 @@ impl Lang {
         match path.rsplit('.').next() {
             Some("rs") => Lang::Rust,
             Some("py" | "pyi") => Lang::Python,
+            Some("java" | "c" | "h" | "cc" | "cpp" | "cxx" | "c++" | "hh" | "hpp" | "hxx" | "h++" | "cs") => Lang::CLike,
             _ => Lang::TypeScript,
         }
     }
@@ -49,14 +53,26 @@ pub fn of_function(sig: &str, name: &str, lang: Lang) -> SigTypes {
         if lang == Lang::Rust && p.split_whitespace().last().is_some_and(|w| w.trim_start_matches('&') == "self") {
             continue;
         }
-        if let Some(ty) = annotation(p) {
+        let ty = if lang == Lang::CLike { before_name(p) } else { annotation(p) };
+        if let Some(ty) = ty {
             params.extend(idents(ty));
         }
     }
     let rest = &sig[close + 1..];
+    if lang == Lang::CLike {
+        // The return type comes first (`public List<User> find(`), or after
+        // `->` (C++'s `auto f() -> T`). Modifiers drop out with the callers'
+        // filter on type symbols.
+        let name_at = sig[..open].rfind(short).unwrap_or(open);
+        let mut returns = idents(&sig[..name_at]);
+        if let Some((_, r)) = rest.split_once("->") {
+            returns.extend(idents(cut_at_top(r, &["{"]).trim()));
+        }
+        return SigTypes { params, returns };
+    }
     let ret = match lang {
         Lang::Rust | Lang::Python => rest.split_once("->").map(|(_, r)| r),
-        Lang::TypeScript => rest.trim_start().strip_prefix(':'),
+        Lang::TypeScript | Lang::CLike => rest.trim_start().strip_prefix(':'),
     };
     let returns = ret
         .map(|r| {
@@ -68,9 +84,24 @@ pub fn of_function(sig: &str, name: &str, lang: Lang) -> SigTypes {
 }
 
 /// Type names in a field's declared type (`pub user: User`, `user?: User;`,
-/// `user: Mapped[User] = relationship()`).
-pub fn of_field(sig: &str) -> Vec<String> {
-    annotation(sig).map(idents).unwrap_or_default()
+/// `user: Mapped[User] = relationship()`, `private final User user`).
+pub fn of_field(sig: &str, lang: Lang) -> Vec<String> {
+    let ty = if lang == Lang::CLike { before_name(sig) } else { annotation(sig) };
+    ty.map(idents).unwrap_or_default()
+}
+
+/// The type in a C-family declaration `Type name` or `Type name = value`:
+/// everything before the last word, without a default value. `None` when
+/// there's only one word (an unnamed parameter, `void`).
+fn before_name(p: &str) -> Option<&str> {
+    let p = match find_top(p, '=') {
+        Some(e) => &p[..e],
+        None => p,
+    };
+    let p = p.trim().trim_end_matches(';').trim_end_matches("[]").trim_end();
+    let cut = p.rfind(|c: char| !is_word(c))?;
+    let ty = p[..=cut].trim();
+    (!ty.is_empty()).then_some(ty)
 }
 
 /// The `(` that opens `short`'s parameter list: after the name (and any
@@ -323,10 +354,23 @@ mod tests {
     }
 
     #[test]
+    fn c_like() {
+        assert_eq!(
+            f("@Override public List<User> findAll(Pageable page, final String q)", "Repo.findAll", Lang::CLike),
+            (v(&["Pageable", "final", "String"]), v(&["Override", "public", "List", "User"]))
+        );
+        assert_eq!(f("public async Task<User?> Get(int id = 0)", "Svc.Get", Lang::CLike), (v(&["int"]), v(&["public", "async", "Task", "User"])));
+        assert_eq!(f("static struct node *find(const struct list *l, int)", "find", Lang::CLike), (v(&["const", "struct", "list"]), v(&["static", "struct", "node"])));
+        assert_eq!(f("auto Repo::get(Id id) -> std::optional<Row>", "Repo.get", Lang::CLike), (v(&["Id"]), v(&["auto", "Repo", "std", "optional", "Row"])));
+    }
+
+    #[test]
     fn fields() {
-        assert_eq!(of_field("pub root: PathBuf"), v(&["PathBuf"]));
-        assert_eq!(of_field("private readonly repo: Repository<User>;"), v(&["Repository", "User"]));
-        assert_eq!(of_field("owner: Mapped[User] = relationship(back_populates=\"x\")"), v(&["Mapped", "User"]));
-        assert_eq!(of_field("count = 0"), v(&[]));
+        assert_eq!(of_field("pub root: PathBuf", Lang::Rust), v(&["PathBuf"]));
+        assert_eq!(of_field("private readonly repo: Repository<User>;", Lang::Rust), v(&["Repository", "User"]));
+        assert_eq!(of_field("owner: Mapped[User] = relationship(back_populates=\"x\")", Lang::Rust), v(&["Mapped", "User"]));
+        assert_eq!(of_field("count = 0", Lang::Rust), v(&[]));
+        assert_eq!(of_field("private final List<User> users", Lang::CLike), v(&["private", "final", "List", "User"]));
+        assert_eq!(of_field("struct node *next", Lang::CLike), v(&["struct", "node"]));
     }
 }

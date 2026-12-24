@@ -85,6 +85,10 @@ subagents in `.claude/agents/`: `caldec-worker`, which makes changes, and
 `caldec-scout`, which answers questions. Output reference:
 [`docs/output_formats.md`](docs/output_formats.md).
 
+Handing work to `caldec-worker` saves the most on bigger changes but takes
+longer. Sonnet and Opus make one-line changes to a named file themselves, and
+if you're in a hurry, say so: they'll do the work themselves, at the usual cost.
+
 To remove Caldec from a project: delete `.caldec/`,
 `.claude/skills/caldec/` and `.claude/agents/caldec-{worker,scout}.md`, and the section between the `caldec:begin` and
 `caldec:end` markers in `AGENTS.md`.

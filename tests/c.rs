@@ -86,8 +86,8 @@ fn includes_resolve_and_calls_reach_definitions() {
         ("include/util/list.h", "int list_len(void);\nint list_push(int v);"),
         ("src/list.c", "#include \"util/list.h\"\nint list_len(void) { return 0; }\nint list_push(int v) { return list_len(); }"),
         ("src/main.c", "#include <stdio.h>\n#include \"../include/util/list.h\"\nint main(void) { list_push(1); return list_len(); }"),
-        ("cpp/repo.hpp", "class Repo {\npublic:\n  void save(int v);\n  int get() const { return 1; }\n};"),
-        ("cpp/repo.cpp", "#include \"repo.hpp\"\nvoid Repo::save(int v) {}"),
+        ("cpp/repo.hpp", "class Repo {\npublic:\n  void save(int v);\n  void flush();\n  int get() const { return 1; }\n};"),
+        ("cpp/repo.cpp", "#include \"repo.hpp\"\nvoid Repo::save(int v) { flush(); }\nvoid Repo::flush() {}"),
         (
             "cpp/service.cpp",
             "#include \"repo.hpp\"\nclass Service {\n  Repo* repo;\npublic:\n  void run(Repo& other) { repo->save(1); other.get(); helper(); }\n  void helper() {}\n};",
@@ -101,4 +101,5 @@ fn includes_resolve_and_calls_reach_definitions() {
     assert!(has(&p, "call", "cpp/service.cpp#Service.run", "cpp/repo.cpp#Repo.save"));
     assert!(has(&p, "call", "cpp/service.cpp#Service.run", "cpp/repo.hpp#Repo.get"), "an inline method");
     assert!(has(&p, "call", "cpp/service.cpp#Service.run", "cpp/service.cpp#Service.helper"));
+    assert!(has(&p, "call", "cpp/repo.cpp#Repo.save", "cpp/repo.cpp#Repo.flush"), "a definition in the same file, not the header's");
 }

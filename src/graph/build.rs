@@ -76,6 +76,7 @@ pub fn compute(project: &Project, files: &FileState, targets: &[&str]) -> Result
         exports: RefCell::default(),
         exportable: RefCell::default(),
         replayed: RefCell::default(),
+        glob_indexes: RefCell::default(),
         load_error: RefCell::default(),
         imports: BTreeMap::new(),
         refs: BTreeMap::new(),
@@ -243,6 +244,20 @@ enum Binding {
 type Memo<T> = (T, Rc<BTreeSet<String>>);
 type Found = Option<(String, String)>;
 type Names = Option<Rc<HashSet<String>>>;
+type GlobIndex = HashMap<String, (String, String)>;
+
+/// Glob lists longer than this are searched through a name index.
+const GLOB_INDEX_MIN: usize = 8;
+
+/// The files whose every name is in scope for the file being built.
+struct Globs<'g> {
+    files: &'g [String],
+    index: Option<&'g GlobIndex>,
+    /// C and C++, whose methods may be defined out of line.
+    c_family: bool,
+    /// The file being built.
+    path: &'g str,
+}
 
 struct Builder<'a> {
     tracked: &'a TrackedFiles<'a>,
@@ -260,6 +275,9 @@ struct Builder<'a> {
     /// Memos whose paths are already recorded for the file being built (by
     /// address of their note set): each is replayed once per file.
     replayed: RefCell<HashSet<usize>>,
+    /// Name indexes of long glob lists (a C# namespace, a Java package),
+    /// shared by the files that import the same list.
+    glob_indexes: RefCell<HashMap<Vec<String>, Memo<Rc<GlobIndex>>>>,
     /// The first error from loading facts, reported after the run.
     load_error: RefCell<Option<anyhow::Error>>,
     /// (from, to) → imported names, in order of appearance
@@ -300,6 +318,7 @@ impl<'a> Builder<'a> {
         let mut bindings: HashMap<&str, Binding> = HashMap::new();
         // Modules whose every name is in scope (`use a::*`).
         let mut globs: Vec<String> = Vec::new();
+        let mut in_globs: HashSet<String> = HashSet::new();
         // Files of multi-file modules in scope (a Java package): they get an
         // import edge only once a name of theirs is used.
         let mut lazy: BTreeSet<String> = BTreeSet::new();
@@ -321,7 +340,7 @@ impl<'a> Builder<'a> {
                     for n in &imp.names {
                         if n.imported == "*" && n.local == "*" {
                             for f in &files {
-                                if f != path && !globs.contains(f) {
+                                if f != path && in_globs.insert(f.clone()) {
                                     globs.push(f.clone());
                                     lazy.insert(f.clone());
                                 }
@@ -358,7 +377,9 @@ impl<'a> Builder<'a> {
                     kept.push(n.imported.clone());
                     if imp.reexport {
                     } else if n.local == "*" {
-                        globs.push(target.clone());
+                        if in_globs.insert(target.clone()) {
+                            globs.push(target.clone());
+                        }
                     } else {
                         bindings.insert(&n.local, Binding::Namespace(target.clone()));
                     }
@@ -391,8 +412,15 @@ impl<'a> Builder<'a> {
             }
         }
 
+        let index = (globs.len() > GLOB_INDEX_MIN).then(|| self.glob_index(&globs));
+        let scope = Globs {
+            files: &globs,
+            index: index.as_deref(),
+            c_family: adapter_for(path).is_some_and(|a| a.name() == "c"),
+            path,
+        };
         for call in &parsed.calls {
-            if let Some((file, sym)) = self.resolve_call(path, parsed, call, &bindings, &globs) {
+            if let Some((file, sym)) = self.resolve_call(path, parsed, call, &bindings, &scope) {
                 if lazy.contains(&file) {
                     let top = sym.split('.').next().unwrap_or(&sym).to_string();
                     self.add_import(path, file.clone(), vec![top]);
@@ -477,6 +505,41 @@ impl<'a> Builder<'a> {
         }
         let memo = self.noting(|| self.resolve_export_in(file, name, depth, &mut HashSet::new()));
         self.exports.borrow_mut().insert(key, memo.clone());
+        memo.0
+    }
+
+    /// Every name the glob-imported `files` export, to its definition: the
+    /// first file with the name wins, as a search in order would find.
+    fn glob_index(&self, files: &[String]) -> Rc<HashMap<String, (String, String)>> {
+        if let Some(hit) = self.replay(self.glob_indexes.borrow().get(files)) {
+            return hit;
+        }
+        let memo = self.noting(|| {
+            let mut index: HashMap<String, (String, String)> = HashMap::new();
+            for g in files {
+                let Some(parsed) = self.facts(g) else {
+                    continue;
+                };
+                if parsed.imports.iter().any(|i| i.reexport) {
+                    let Some(names) = self.exportable_names(g) else {
+                        continue;
+                    };
+                    for name in names.iter() {
+                        if !index.contains_key(name)
+                            && let Some(hit) = self.resolve_export(g, name, 0)
+                        {
+                            index.insert(name.clone(), hit);
+                        }
+                    }
+                } else {
+                    for s in parsed.symbols.iter().filter(|s| s.exported) {
+                        index.entry(s.name.clone()).or_insert_with(|| (g.clone(), s.name.clone()));
+                    }
+                }
+            }
+            Rc::new(index)
+        });
+        self.glob_indexes.borrow_mut().insert(files.to_vec(), memo.clone());
         memo.0
     }
 
@@ -616,7 +679,7 @@ impl<'a> Builder<'a> {
         parsed: &Parsed,
         call: &Call,
         bindings: &HashMap<&str, Binding>,
-        globs: &[String],
+        globs: &Globs,
     ) -> Option<(String, String)> {
         // A name visible at module level: an imported binding, a local
         // top-level symbol, or a name from a glob import.
@@ -629,7 +692,10 @@ impl<'a> Builder<'a> {
                     .iter()
                     .any(|s| s.name == name)
                     .then(|| (path.to_string(), name.to_string()))
-                    .or_else(|| globs.iter().find_map(|g| self.resolve_export(g, name, 0))),
+                    .or_else(|| match globs.index {
+                        Some(index) => index.get(name).cloned(),
+                        None => globs.files.iter().find_map(|g| self.resolve_export(g, name, 0)),
+                    }),
             }
         };
 
@@ -680,9 +746,13 @@ impl<'a> Builder<'a> {
     /// defines methods out of line (`void Repo::save() {}` in `repo.cpp`),
     /// and the C adapter puts that source file among the globs ahead of its
     /// header. The first glob file defining the same `Class.member` wins.
-    fn out_of_line(&self, globs: &[String], hit: (String, String)) -> (String, String) {
+    fn out_of_line(&self, globs: &Globs, hit: (String, String)) -> (String, String) {
         let (file, target) = &hit;
-        for g in globs {
+        // Defined in this very file: nothing nearer.
+        if !globs.c_family || file == globs.path {
+            return hit;
+        }
+        for g in globs.files {
             if g == file {
                 break;
             }

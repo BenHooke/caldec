@@ -130,7 +130,13 @@ impl Extractor<'_> {
             }
             None => Import { line, source: target, names: vec![glob()], reexport: false, type_only: false },
         };
-        self.imports.push(import);
+        // `global using`: in scope in every file of the project, which sees
+        // it through this file (see `resolve`): it's passed on.
+        let global = node.children(&mut node.walk()).any(|c| c.kind() == "global");
+        self.imports.push(import.clone());
+        if global {
+            self.imports.push(Import { reexport: true, ..import });
+        }
     }
 
     fn declaration(&mut self, node: Node, outer: Option<&str>) {

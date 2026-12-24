@@ -90,3 +90,23 @@ fn namespaces_and_calls_resolve() {
     assert!(has(&p, "import", "src/Acme.App/Web/Ctl.cs", &format!("{users}/Svc.cs")));
     assert!(!has(&p, "import", "src/Acme.App/Web/Ctl.cs", &format!("{users}/User.cs")), "unused namespace files get no edge");
 }
+
+#[test]
+fn global_usings_and_dotted_project_folders() {
+    // eShop's layout: root namespace `Shop` left out of the folder names,
+    // and the project folder `Ordering.API` named with a dot.
+    let (_tmp, p) = project_with(&[
+        ("src/Ordering.API/Ordering.API.csproj", "<Project />"),
+        ("src/Ordering.API/GlobalUsings.cs", "global using Shop.Ordering.Domain;\nglobal using System;"),
+        ("src/Ordering.Domain/Order.cs", "namespace Shop.Ordering.Domain;\npublic class Order { public void Ship() {} }"),
+        (
+            "src/Ordering.API/Application/Commands/Handler.cs",
+            "namespace Shop.Ordering.API.Application.Commands;\npublic class Handler { void Go(Order o) { o.Ship(); new Helper().Run(); } }",
+        ),
+        ("src/Ordering.API/Application/Commands/Helper.cs", "namespace Shop.Ordering.API.Application.Commands;\npublic class Helper { public void Run() {} }"),
+    ]);
+    index::run(&p).unwrap();
+    let go = "src/Ordering.API/Application/Commands/Handler.cs#Handler.Go";
+    assert!(has(&p, "call", go, "src/Ordering.Domain/Order.cs#Order.Ship"), "through a global using");
+    assert!(has(&p, "call", go, "src/Ordering.API/Application/Commands/Helper.cs#Helper"), "new Helper()");
+}

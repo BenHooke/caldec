@@ -30,31 +30,28 @@ impl<'a> CSharpResolver<'a> {
         let segs: Vec<&str> = ns.split('.').collect();
         let mut found = BTreeSet::new();
         // `A/B/C`, `A.B/C`, …, `A.B.C`: a directory ending with one of them.
-        for k in 1..=segs.len() {
-            let head = segs[..k].join(".");
-            let rest = segs[k..].join("/");
-            let suffix = if rest.is_empty() { head.clone() } else { format!("{head}/{rest}") };
-            let last = suffix.rsplit('/').next().unwrap_or(&suffix);
-            for d in self.files.dirs_named(last) {
-                if d == suffix || d.ends_with(&format!("/{suffix}")) {
-                    found.insert(d);
-                }
+        // Failing that, the same with leading segments left out (the root
+        // namespace `eShop` of `eShop.Ordering.API.Commands` in
+        // `src/Ordering.API/Commands/`), but not for the framework's
+        // namespaces, which no project folder stands for.
+        let framework = matches!(segs[0], "System" | "Microsoft");
+        for j in 0..segs.len() {
+            if j > 0 && framework {
+                break;
             }
-        }
-        // The root namespace left out: `Acme.Data` in `src/Data/`. Not for
-        // the framework's namespaces, which no project folder stands for.
-        if found.is_empty() && segs.len() > 1 && !matches!(segs[0], "System" | "Microsoft") {
-            for j in 1..segs.len() {
-                let suffix = segs[j..].join("/");
-                let last = segs[segs.len() - 1];
+            for k in j + 1..=segs.len() {
+                let head = segs[j..k].join(".");
+                let rest = segs[k..].join("/");
+                let suffix = if rest.is_empty() { head.clone() } else { format!("{head}/{rest}") };
+                let last = suffix.rsplit('/').next().unwrap_or(&suffix);
                 for d in self.files.dirs_named(last) {
                     if d == suffix || d.ends_with(&format!("/{suffix}")) {
                         found.insert(d);
                     }
                 }
-                if !found.is_empty() {
-                    break;
-                }
+            }
+            if !found.is_empty() {
+                break;
             }
         }
         let dirs: Vec<String> = found.into_iter().collect();
@@ -75,7 +72,22 @@ impl ImportResolver for CSharpResolver<'_> {
     fn resolve(&self, from: &str, specifier: &str) -> Resolved {
         if let Some(ns) = specifier.strip_prefix(OWN) {
             let here = from.rfind('/').map_or("", |i| &from[..i]).to_string();
-            let mut dirs = vec![here];
+            let mut dirs = vec![here.clone()];
+            // The project root (beside its .csproj), where `global using`s live.
+            let mut d = here.as_str();
+            loop {
+                if self.files.files_in(d).iter().any(|f| f.ends_with(".csproj")) {
+                    if d != here {
+                        dirs.push(d.to_string());
+                    }
+                    break;
+                }
+                match d.rfind('/') {
+                    Some(i) => d = &d[..i],
+                    None if !d.is_empty() => d = "",
+                    None => break,
+                }
+            }
             if !ns.is_empty() {
                 dirs.extend(self.namespace_dirs(ns));
             }

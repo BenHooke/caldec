@@ -9,9 +9,11 @@
 
 mod resolve;
 
-use super::{Adapter, Call, Import, ImportName, ImportResolver, Kind, MemberType, Parsed, ProjectFiles, Symbol};
+use super::{Adapter, Call, Import, ImportName, ImportResolver, Kind, MemberType, Parsed, ProjectFiles, ScopeLocals, Symbol};
 use anyhow::{Context, Result};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use tree_sitter::{Node, Parser};
 
 const SIGNATURE_MAX: usize = 200;
@@ -30,7 +32,9 @@ impl Adapter for CSharp {
     fn parse(&self, _path: &str, source: &[u8]) -> Result<Parsed> {
         let mut parser = Parser::new();
         parser.set_language(&tree_sitter_c_sharp::LANGUAGE.into())?;
-        let tree = parser.parse(source, None).context("tree-sitter returned no tree")?;
+        // Names and signatures are read from `source` itself: the
+        // stand-in has the same length.
+        let tree = parser.parse(async_as_name(source), None).context("tree-sitter returned no tree")?;
         let root = tree.root_node();
         let mut ex = Extractor { src: source, ..Extractor::default() };
         ex.items(root, None);
@@ -83,6 +87,8 @@ struct Extractor<'s> {
     classes: Vec<(usize, usize, String)>,
     field_types: HashMap<String, HashMap<String, String>>,
     methods: HashMap<String, HashSet<String>>,
+    /// Each function's typed locals, by scope node id (built on first use).
+    locals: RefCell<HashMap<usize, Rc<ScopeLocals>>>,
 }
 
 impl Extractor<'_> {
@@ -352,35 +358,37 @@ impl Extractor<'_> {
                         }
                     }
                 }
-                let mut found = None;
-                let mut stack = vec![s];
-                while let Some(n) = stack.pop() {
-                    if n.start_byte() >= at.start_byte() {
-                        continue;
-                    }
-                    if n.kind() == "variable_declaration" {
-                        let ty = n.child_by_field_name("type");
-                        for d in n.named_children(&mut n.walk()).filter(|c| c.kind() == "variable_declarator") {
-                            if d.child_by_field_name("name").is_some_and(|x| self.text(x) == var) {
-                                let declared = ty.and_then(|t| self.type_name(t));
-                                // `var u = new User()`: the constructed type.
-                                let inferred = || {
-                                    d.named_children(&mut d.walk())
-                                        .find(|c| c.kind() == "object_creation_expression")
-                                        .and_then(|c| c.child_by_field_name("type"))
-                                        .and_then(|t| self.type_name(t))
-                                };
-                                found = declared.or_else(inferred).or(found);
-                            }
-                        }
-                    }
-                    stack.extend(n.named_children(&mut n.walk()));
-                }
-                return found;
+                return self.scope_locals(s).type_before(var, at.start_byte());
             }
             scope = s.parent();
         }
         None
+    }
+
+    fn scope_locals(&self, s: Node) -> Rc<ScopeLocals> {
+        if let Some(l) = self.locals.borrow().get(&s.id()) {
+            return l.clone();
+        }
+        let l = Rc::new(ScopeLocals::collect(s, |n, add| {
+            if n.kind() != "variable_declaration" {
+                return;
+            }
+            let ty = n.child_by_field_name("type");
+            for d in n.named_children(&mut n.walk()).filter(|c| c.kind() == "variable_declarator") {
+                let Some(name) = d.child_by_field_name("name") else { continue };
+                let declared = ty.and_then(|t| self.type_name(t));
+                // `var u = new User()`: the constructed type.
+                let inferred = || {
+                    d.named_children(&mut d.walk())
+                        .find(|c| c.kind() == "object_creation_expression")
+                        .and_then(|c| c.child_by_field_name("type"))
+                        .and_then(|t| self.type_name(t))
+                };
+                add(self.text(name), declared.or_else(inferred));
+            }
+        }));
+        self.locals.borrow_mut().insert(s.id(), l.clone());
+        l
     }
 
     fn push(&mut self, node: Node, kind: Kind, name: String, exported: bool, signature: String) {
@@ -402,6 +410,28 @@ impl Extractor<'_> {
         let raw = String::from_utf8_lossy(&self.src[start..end]);
         raw.split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches(['=', ';', ' ']).to_string()
     }
+}
+
+/// `source` with `async` used as a name (`bool async`, `F(async, 1)`, a
+/// common test parameter) swapped for a same-length identifier: the
+/// grammar reads it as the start of an async lambda, and error recovery
+/// can then lose the whole file. As a modifier or before a lambda it is
+/// followed by a name, `(` or `delegate`, and is kept.
+fn async_as_name(source: &[u8]) -> Vec<u8> {
+    let mut out = source.to_vec();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'@';
+    let mut i = 0;
+    while let Some(at) = source[i..].windows(5).position(|w| w == b"async").map(|p| p + i) {
+        i = at + 5;
+        if at > 0 && word(source[at - 1]) || source.get(i).copied().is_some_and(word) {
+            continue;
+        }
+        let next = source[i..].iter().copied().find(|b| !b.is_ascii_whitespace());
+        if next.is_some_and(|b| b",);.:=?&|!^+-*/%<>]}".contains(&b)) {
+            out[at..i].copy_from_slice(b"asyn_");
+        }
+    }
+    out
 }
 
 fn qualify(outer: Option<&str>, name: &str) -> String {

@@ -7,7 +7,7 @@ use crate::project::Project;
 use crate::state::FileState;
 use crate::symbols;
 use anyhow::Result;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::rc::Rc;
@@ -59,6 +59,8 @@ pub fn compute(project: &Project, files: &FileState, targets: &[&str]) -> Result
         seen: RefCell::default(),
         recorders: RefCell::default(),
         configs: RefCell::default(),
+        by_name: OnceCell::new(),
+        dirs_by_name: OnceCell::new(),
     };
     let mut resolvers: HashMap<&'static str, Box<dyn ImportResolver + '_>> = HashMap::new();
     for path in files.keys() {
@@ -120,6 +122,8 @@ pub fn unresolved_imports(project: &Project, files: &FileState, path: &str) -> R
         seen: RefCell::default(),
         recorders: RefCell::default(),
         configs: RefCell::default(),
+        by_name: OnceCell::new(),
+        dirs_by_name: OnceCell::new(),
     };
     let Some(adapter) = adapter_for(path) else {
         return Ok(Vec::new());
@@ -146,6 +150,10 @@ struct TrackedFiles<'a> {
     /// Open recordings (see `Builder::noting`): each also gets every path.
     recorders: RefCell<Vec<BTreeSet<String>>>,
     configs: RefCell<BTreeSet<String>>,
+    /// File name → paths, and directory name → directory paths (sorted),
+    /// built on first use: resolvers ask for them once per import.
+    by_name: OnceCell<HashMap<String, Vec<String>>>,
+    dirs_by_name: OnceCell<HashMap<String, Vec<String>>>,
 }
 
 impl TrackedFiles<'_> {
@@ -196,26 +204,32 @@ impl ProjectFiles for TrackedFiles<'_> {
     }
 
     fn named(&self, file_name: &str) -> Vec<String> {
-        self.files
-            .keys()
-            .filter(|p| p.rsplit('/').next() == Some(file_name))
-            .cloned()
-            .collect()
+        let by_name = self.by_name.get_or_init(|| {
+            let mut map: HashMap<String, Vec<String>> = HashMap::new();
+            for path in self.files.keys() {
+                let name = path.rsplit('/').next().unwrap_or(path);
+                map.entry(name.to_string()).or_default().push(path.clone());
+            }
+            map
+        });
+        by_name.get(file_name).cloned().unwrap_or_default()
     }
 
     fn dirs_named(&self, name: &str) -> Vec<String> {
-        let mut out = BTreeSet::new();
-        for path in self.files.keys() {
-            let mut end = 0;
-            for comp in path.split('/').collect::<Vec<_>>().iter().rev().skip(1).rev() {
-                end += comp.len();
-                if *comp == name {
-                    out.insert(path[..end].to_string());
+        let dirs_by_name = self.dirs_by_name.get_or_init(|| {
+            let mut sets: HashMap<String, BTreeSet<String>> = HashMap::new();
+            for path in self.files.keys() {
+                let mut end = 0;
+                let comps: Vec<&str> = path.split('/').collect();
+                for comp in &comps[..comps.len() - 1] {
+                    end += comp.len();
+                    sets.entry(comp.to_string()).or_default().insert(path[..end].to_string());
+                    end += 1;
                 }
-                end += 1;
             }
-        }
-        out.into_iter().collect()
+            sets.into_iter().map(|(k, v)| (k, v.into_iter().collect())).collect()
+        });
+        dirs_by_name.get(name).cloned().unwrap_or_default()
     }
 
     fn files_in(&self, dir: &str) -> Vec<String> {
@@ -253,8 +267,10 @@ const GLOB_INDEX_MIN: usize = 8;
 struct Globs<'g> {
     files: &'g [String],
     index: Option<&'g GlobIndex>,
-    /// C and C++, whose methods may be defined out of line.
-    c_family: bool,
+    /// C and C++ (`files` is the flattened include closure), whose methods
+    /// may be defined out of line: each name to the position of the first
+    /// file defining it, exported or not.
+    defined: Option<&'g HashMap<String, usize>>,
     /// The file being built.
     path: &'g str,
 }
@@ -412,11 +428,22 @@ impl<'a> Builder<'a> {
             }
         }
 
-        let index = (globs.len() > GLOB_INDEX_MIN).then(|| self.glob_index(&globs));
+        let c_family = adapter_for(path).is_some_and(|a| a.name() == "c");
+        // C and C++ headers re-export their includes, so the names in scope
+        // are those of the whole include closure: flattened once per file,
+        // rather than searched header by header for every name.
+        let (globs, index, defined) = if c_family {
+            let files = self.include_closure(&globs);
+            let (index, defined) = self.flat_index(&files);
+            (files, Some(Rc::new(index)), Some(defined))
+        } else {
+            let index = (globs.len() > GLOB_INDEX_MIN).then(|| self.glob_index(&globs));
+            (globs, index, None)
+        };
         let scope = Globs {
             files: &globs,
             index: index.as_deref(),
-            c_family: adapter_for(path).is_some_and(|a| a.name() == "c"),
+            defined: defined.as_ref(),
             path,
         };
         for call in &parsed.calls {
@@ -541,6 +568,67 @@ impl<'a> Builder<'a> {
         });
         self.glob_indexes.borrow_mut().insert(files.to_vec(), memo.clone());
         memo.0
+    }
+
+    /// `globs` followed through every `* from` re-export, in the order a
+    /// search for a name would visit them: each file, then (depth first)
+    /// what it re-exports, at most `MAX_REEXPORT_DEPTH` deep, each file once.
+    fn include_closure(&self, globs: &[String]) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut depth_of: HashMap<String, usize> = HashMap::new();
+        let mut stack: Vec<(String, usize)> = globs.iter().rev().map(|g| (g.clone(), 0)).collect();
+        while let Some((file, depth)) = stack.pop() {
+            match depth_of.get(&file) {
+                // Reached again no shallower: nothing new below it.
+                Some(&d) if d <= depth => continue,
+                Some(_) => {}
+                None => out.push(file.clone()),
+            }
+            depth_of.insert(file.clone(), depth);
+            if depth >= MAX_REEXPORT_DEPTH {
+                continue;
+            }
+            let Some(parsed) = self.facts(&file) else {
+                continue;
+            };
+            let mut nexts = Vec::new();
+            for imp in parsed.imports.iter().filter(|i| i.reexport) {
+                if !imp.names.iter().any(|n| n.imported == "*" && n.local == "*") {
+                    continue;
+                }
+                match self.resolve(&file, &imp.source) {
+                    Resolved::File(next) => nexts.push(next),
+                    Resolved::Files(files) => nexts.extend(files),
+                    _ => {}
+                }
+            }
+            for next in nexts.into_iter().rev().filter(|n| *n != file) {
+                stack.push((next, depth + 1));
+            }
+        }
+        out
+    }
+
+    /// For a flattened include closure: each exported name to its first
+    /// definition, and each name to the position of the first file that
+    /// has a symbol by that name.
+    fn flat_index(&self, files: &[String]) -> (GlobIndex, HashMap<String, usize>) {
+        let mut index = GlobIndex::new();
+        let mut defined: HashMap<String, usize> = HashMap::new();
+        for (i, f) in files.iter().enumerate() {
+            let Some(parsed) = self.facts(f) else {
+                continue;
+            };
+            for s in parsed.symbols.iter() {
+                if !defined.contains_key(&s.name) {
+                    defined.insert(s.name.clone(), i);
+                }
+                if s.exported && !index.contains_key(&s.name) {
+                    index.insert(s.name.clone(), (f.clone(), s.name.clone()));
+                }
+            }
+        }
+        (index, defined)
     }
 
     /// False if `file` can't export `name` however its re-exports resolve.
@@ -748,19 +836,18 @@ impl<'a> Builder<'a> {
     /// header. The first glob file defining the same `Class.member` wins.
     fn out_of_line(&self, globs: &Globs, hit: (String, String)) -> (String, String) {
         let (file, target) = &hit;
+        let Some(defined) = globs.defined else {
+            return hit;
+        };
         // Defined in this very file: nothing nearer.
-        if !globs.c_family || file == globs.path {
+        if file == globs.path {
             return hit;
         }
-        for g in globs.files {
-            if g == file {
-                break;
-            }
-            if self.facts(g).is_some_and(|p| p.symbols.iter().any(|s| &s.name == target)) {
-                return (g.clone(), target.clone());
-            }
+        let at = globs.files.iter().position(|g| g == file);
+        match defined.get(target) {
+            Some(&i) if at.is_none_or(|at| i < at) => (globs.files[i].clone(), target.clone()),
+            _ => hit,
         }
-        hit
     }
 
     /// A `::` path call: `Type::new`, `module::f`, `crate::a::b::f`,
@@ -846,6 +933,18 @@ impl<'a> Builder<'a> {
             return None;
         }
         let sig = &parsed.symbols.iter().find(|s| s.name == class)?.signature;
+        // A C# `partial class` split across files (`JsonReader.cs`,
+        // `JsonReader.Async.cs`): its other parts, looked for beside it.
+        if sig.split_whitespace().any(|w| w == "partial") {
+            let dir = file.rfind('/').map_or("", |i| &file[..i]);
+            for other in self.tracked.files_in(dir).iter().filter(|f| *f != file) {
+                if self.facts(other).is_some_and(|p| {
+                    p.symbols.iter().any(|s| s.name == target) && p.symbols.iter().any(|s| s.name == class)
+                }) {
+                    return Some((other.clone(), target));
+                }
+            }
+        }
         let base = base_class(sig)?;
         let (base_file, base_class) = self.resolve_local(file, base, 0)?;
         self.find_member(&base_file, &base_class, member, depth + 1)

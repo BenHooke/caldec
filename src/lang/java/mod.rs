@@ -10,9 +10,11 @@
 
 mod resolve;
 
-use super::{Adapter, Call, Import, ImportName, ImportResolver, Kind, MemberType, Parsed, ProjectFiles, Symbol};
+use super::{Adapter, Call, Import, ImportName, ImportResolver, Kind, MemberType, Parsed, ProjectFiles, ScopeLocals, Symbol};
 use anyhow::{Context, Result};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use tree_sitter::{Node, Parser};
 
 const SIGNATURE_MAX: usize = 200;
@@ -92,6 +94,8 @@ struct Extractor<'s> {
     methods: HashMap<String, HashSet<String>>,
     /// Class bodies: `(start, end, qualified class)`.
     classes: Vec<(usize, usize, String)>,
+    /// Each function's typed locals, by scope node id (built on first use).
+    locals: RefCell<HashMap<usize, Rc<ScopeLocals>>>,
 }
 
 impl Extractor<'_> {
@@ -332,31 +336,27 @@ impl Extractor<'_> {
 
     /// A `Type var = …` (or `for (Type var : …)`) in `scope` before `before`.
     fn declared_in(&self, scope: Node, var: &str, before: usize) -> Option<String> {
-        let mut found = None;
-        let mut stack = vec![scope];
-        while let Some(n) = stack.pop() {
-            if n.start_byte() >= before {
-                continue;
-            }
-            match n.kind() {
-                "local_variable_declaration" => {
-                    let ty = n.child_by_field_name("type");
-                    for d in n.children_by_field_name("declarator", &mut n.walk()) {
-                        if d.child_by_field_name("name").is_some_and(|x| self.text(x) == var) {
-                            found = ty.and_then(|t| self.type_name(t)).or(found);
-                        }
-                    }
-                }
-                "enhanced_for_statement" | "catch_formal_parameter" | "resource" => {
-                    if n.child_by_field_name("name").is_some_and(|x| self.text(x) == var) {
-                        found = n.child_by_field_name("type").and_then(|t| self.type_name(t)).or(found);
-                    }
-                }
-                _ => {}
-            }
-            stack.extend(n.named_children(&mut n.walk()));
+        if let Some(l) = self.locals.borrow().get(&scope.id()) {
+            return l.type_before(var, before);
         }
-        found
+        let l = Rc::new(ScopeLocals::collect(scope, |n, add| match n.kind() {
+            "local_variable_declaration" => {
+                let ty = n.child_by_field_name("type");
+                for d in n.children_by_field_name("declarator", &mut n.walk()) {
+                    if let Some(name) = d.child_by_field_name("name") {
+                        add(self.text(name), ty.and_then(|t| self.type_name(t)));
+                    }
+                }
+            }
+            "enhanced_for_statement" | "catch_formal_parameter" | "resource" => {
+                if let Some(name) = n.child_by_field_name("name") {
+                    add(self.text(name), n.child_by_field_name("type").and_then(|t| self.type_name(t)));
+                }
+            }
+            _ => {}
+        }));
+        self.locals.borrow_mut().insert(scope.id(), l.clone());
+        l.type_before(var, before)
     }
 
     fn owner(&self, byte: usize) -> Option<String> {

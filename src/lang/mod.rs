@@ -5,6 +5,7 @@
 //! Everything outside this module is language-independent.
 
 use anyhow::Result;
+use std::collections::HashMap;
 use std::path::Path;
 use tree_sitter::Node;
 
@@ -357,6 +358,36 @@ pub fn error_lines(root: Node) -> Vec<usize> {
     out.sort_unstable();
     out.dedup();
     out
+}
+
+/// The typed local declarations of one function or method, by variable
+/// name: `(declaration start byte, declared type)` in source order. Built
+/// once per scope, so looking up a call's receiver doesn't walk the whole
+/// function again (quadratic in long generated methods).
+#[derive(Default)]
+pub(crate) struct ScopeLocals(HashMap<String, Vec<(usize, Option<String>)>>);
+
+impl ScopeLocals {
+    /// Walks `scope` once in source order; `declared` reports each
+    /// `(name, type)` a node declares.
+    pub(crate) fn collect(scope: Node, mut declared: impl FnMut(Node, &mut dyn FnMut(String, Option<String>))) -> Self {
+        let mut out: HashMap<String, Vec<(usize, Option<String>)>> = HashMap::new();
+        let mut stack = vec![scope];
+        while let Some(n) = stack.pop() {
+            let start = n.start_byte();
+            declared(n, &mut |name, ty| out.entry(name).or_default().push((start, ty)));
+            let mut children: Vec<Node> = n.named_children(&mut n.walk()).collect();
+            children.reverse();
+            stack.extend(children);
+        }
+        ScopeLocals(out)
+    }
+
+    /// The type of the last typed declaration of `var` that starts before
+    /// `before`.
+    pub(crate) fn type_before(&self, var: &str, before: usize) -> Option<String> {
+        self.0.get(var)?.iter().take_while(|(s, _)| *s < before).filter_map(|(_, t)| t.clone()).last()
+    }
 }
 
 /// True if any adapter treats `path` as resolution configuration.

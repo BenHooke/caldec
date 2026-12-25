@@ -110,3 +110,36 @@ fn global_usings_and_dotted_project_folders() {
     assert!(has(&p, "call", go, "src/Ordering.Domain/Order.cs#Order.Ship"), "through a global using");
     assert!(has(&p, "call", go, "src/Ordering.API/Application/Commands/Helper.cs#Helper"), "new Helper()");
 }
+
+#[test]
+fn async_as_a_parameter_name() {
+    // EF Core's tests name a `bool async` parameter and pass it on; the
+    // grammar alone reads `F(async, …)` as an async lambda and loses the file.
+    let src = "namespace T;\npublic class Q {\n  public virtual Task One(bool async)\n    => Run(async, ss => ss.Set<Gear>().Where(g => g.Ok), assertEmpty: true);\n  public async Task Two() { await Run(true, x => x); }\n  Task Run(bool async, object q, bool assertEmpty = false) => null;\n}";
+    assert_eq!(
+        symbols(src),
+        vec![
+            s("class", "Q", true),
+            s("method", "Q.One", false),
+            s("method", "Q.Two", false),
+            s("method", "Q.Run", false),
+        ]
+    );
+    let parsed = adapter_for("A.cs").unwrap().parse("A.cs", src.as_bytes()).unwrap();
+    let one = parsed.symbols.iter().find(|s| s.name == "Q.One").unwrap();
+    assert!(one.signature.contains("bool async"), "signatures keep the source text: {}", one.signature);
+}
+
+#[test]
+fn partial_classes_across_files() {
+    // Newtonsoft's `JsonReader` is split into `JsonReader.cs` and
+    // `JsonReader.Async.cs`; a call through the type finds the right part.
+    let (_tmp, p) = project_with(&[
+        ("Lib/JsonReader.Async.cs", "namespace Lib;\npublic abstract partial class JsonReader { public virtual Task<bool> ReadAsync() => null; }"),
+        ("Lib/JsonReader.cs", "namespace Lib;\npublic abstract partial class JsonReader { public abstract bool Read(); }"),
+        ("Tests/T.cs", "using Lib;\nnamespace Tests;\npublic class T { void Go(JsonReader r) { r.Read(); r.ReadAsync(); } }"),
+    ]);
+    index::run(&p).unwrap();
+    assert!(has(&p, "call", "Tests/T.cs#T.Go", "Lib/JsonReader.cs#JsonReader.Read"));
+    assert!(has(&p, "call", "Tests/T.cs#T.Go", "Lib/JsonReader.Async.cs#JsonReader.ReadAsync"));
+}

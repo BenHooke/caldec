@@ -103,3 +103,55 @@ fn includes_resolve_and_calls_reach_definitions() {
     assert!(has(&p, "call", "cpp/service.cpp#Service.run", "cpp/service.cpp#Service.helper"));
     assert!(has(&p, "call", "cpp/repo.cpp#Repo.save", "cpp/repo.cpp#Repo.flush"), "a definition in the same file, not the header's");
 }
+
+#[test]
+fn namespace_macros_and_cplusplus_guards() {
+    // abseil and nlohmann open namespaces with a bare macro line.
+    let src = "namespace absl {\nABSL_NAMESPACE_BEGIN\nclass Foo {\n public:\n  void f();\n};\nvoid Foo::f() {}\nABSL_NAMESPACE_END\n}";
+    assert_eq!(
+        symbols("a.cc", src),
+        vec![s("class", "Foo", (3, 6)), s("method", "Foo.f", (5, 5)), s("method", "Foo.f", (7, 7))]
+    );
+    // In C, the `__cplusplus` branch is never compiled: its braces don't balance.
+    let src = "#ifdef __cplusplus\nextern \"C\" {\nnamespace r {\n#endif\nint a(void);\n#if defined(__cplusplus)\nint cpp_only;\n#else\nint c_only;\n#endif\n#ifdef __cplusplus\n}\n}\n#endif\nenum e {\n  E_ONE, /* first */\n  /* the count */\n  E_COUNT\n};\nenum f\n{\n  F_MAX\n};";
+    assert_eq!(
+        symbols("a.c", src),
+        vec![
+            s("fn", "a", (5, 5)),
+            s("var", "c_only", (9, 9)),
+            s("enum", "e", (15, 19)),
+            s("field", "e.E_ONE", (16, 16)),
+            s("field", "e.E_COUNT", (18, 18)),
+            s("enum", "f", (20, 23)),
+            s("field", "f.F_MAX", (22, 22)),
+        ]
+    );
+}
+
+#[test]
+fn calls_reach_definitions_through_nested_includes() {
+    // `main.cc` sees `Log` only through `api.h`, which includes `log.h`:
+    // the call lands on the definition in `log.cc`.
+    let (_tmp, p) = project_with(&[
+        ("log.h", "class Log {\npublic:\n  void Write(int v);\n};"),
+        ("log.cc", "#include \"log.h\"\nvoid Log::Write(int v) {}"),
+        ("api.h", "#include \"log.h\"\nint api_version();"),
+        ("main.cc", "#include \"api.h\"\nvoid run() {\n  Log log;\n  log.Write(api_version());\n}"),
+    ]);
+    index::run(&p).unwrap();
+    assert!(has(&p, "call", "main.cc#run", "log.cc#Log.Write"));
+    assert!(has(&p, "call", "main.cc#run", "api.h#api_version"));
+}
+
+#[test]
+fn shadowed_locals_use_the_nearest_declaration() {
+    let (_tmp, p) = project_with(&[
+        ("a.hpp", "class A {\npublic:\n  void Go();\n};\nclass B {\npublic:\n  void Go();\n};"),
+        ("main.cpp", "#include \"a.hpp\"\nvoid run(bool f) {\n  if (f) {\n    A x;\n    x.Go();\n  } else {\n    B x;\n    x.Go();\n  }\n}"),
+    ]);
+    index::run(&p).unwrap();
+    let edges = graph::load(&p).unwrap().unwrap();
+    let lines = |to: &str| edges.iter().find(|e| e.kind.code() == "call" && e.from == "main.cpp#run" && e.to == to).map(|e| e.detail.clone());
+    assert_eq!(lines("a.hpp#A.Go").as_deref(), Some("5"));
+    assert_eq!(lines("a.hpp#B.Go").as_deref(), Some("8"));
+}

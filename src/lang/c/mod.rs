@@ -13,9 +13,11 @@
 
 mod resolve;
 
-use super::{Adapter, Call, Import, ImportName, ImportResolver, Kind, MemberType, Parsed, ProjectFiles, Symbol};
+use super::{Adapter, Call, Import, ImportName, ImportResolver, Kind, MemberType, Parsed, ProjectFiles, ScopeLocals, Symbol};
 use anyhow::{Context, Result};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use tree_sitter::{Node, Parser};
 
 const SIGNATURE_MAX: usize = 200;
@@ -40,7 +42,9 @@ impl Adapter for C {
         let language: tree_sitter::Language = if cpp { tree_sitter_cpp::LANGUAGE.into() } else { tree_sitter_c::LANGUAGE.into() };
         let mut parser = Parser::new();
         parser.set_language(&language)?;
-        let tree = parser.parse(source, None).context("tree-sitter returned no tree")?;
+        // Names and signatures are read from `source` itself: the blanked
+        // copy has the same length.
+        let tree = parser.parse(blank_macro_lines(source, cpp), None).context("tree-sitter returned no tree")?;
         let root = tree.root_node();
         let mut ex = Extractor { src: source, ..Extractor::default() };
         ex.items(root, None);
@@ -67,6 +71,141 @@ impl Adapter for C {
     fn export_keyword(&self) -> &'static str {
         ""
     }
+}
+
+/// `source` with lines the grammar can't use turned into spaces (offsets
+/// and line numbers are unchanged), since error recovery around them can
+/// lose the declarations nearby:
+/// - a line that is only an all-caps macro name (`ABSL_NAMESPACE_BEGIN`,
+///   `Q_OBJECT`), except in an enum's braces (its constants) or after a
+///   line of code ending in `,`, `(` or `=` (an argument, a value);
+/// - in C, the C++-only branch of `#ifdef __cplusplus` (and the directives
+///   of that group): its `extern "C" {` or `namespace` leaves braces that
+///   don't balance.
+fn blank_macro_lines(source: &[u8], cpp: bool) -> Vec<u8> {
+    // Open `#if` groups: `Some(blanking)` for a `__cplusplus` test.
+    let mut groups: Vec<Option<bool>> = Vec::new();
+    let mut out = source.to_vec();
+    let mut start = 0;
+    let mut prev_end: Option<u8> = None;
+    // Inside `enum … {`, or after `enum …` with its `{` still to come.
+    let (mut in_enum, mut enum_pending) = (false, false);
+    // The previous line was a directive ending in `\`.
+    let mut continued = false;
+    while start < source.len() {
+        let end = source[start..].iter().position(|&b| b == b'\n').map_or(source.len(), |i| start + i);
+        let line = source[start..end].trim_ascii();
+        let mut blank = false;
+        let in_directive = continued || line.starts_with(b"#");
+        continued = in_directive && line.ends_with(b"\\");
+        if continued || in_directive && !line.starts_with(b"#") {
+            // A directive's continuation lines: not code, never blanked.
+        } else if let Some(directive) = line.strip_prefix(b"#") {
+            let words: Vec<&[u8]> = directive.split(|b| b.is_ascii_whitespace()).filter(|w| !w.is_empty()).collect();
+            let rest: Vec<u8> = words.iter().skip(1).flat_map(|w| w.iter().copied()).collect();
+            let cplus_test = |positive: bool| -> Option<bool> {
+                if cpp {
+                    return None;
+                }
+                let blanking = match words.first().copied() {
+                    Some(b"ifdef") if rest == b"__cplusplus" => positive,
+                    Some(b"ifndef") if rest == b"__cplusplus" => !positive,
+                    Some(b"if") if rest == b"defined(__cplusplus)" || rest == b"defined__cplusplus" => positive,
+                    Some(b"if") if rest == b"!defined(__cplusplus)" => !positive,
+                    _ => return None,
+                };
+                Some(blanking)
+            };
+            match words.first().copied() {
+                Some(b"if" | b"ifdef" | b"ifndef") => {
+                    let group = cplus_test(true);
+                    blank = group.is_some();
+                    groups.push(group);
+                }
+                Some(b"else") => {
+                    if let Some(Some(blanking)) = groups.last_mut() {
+                        *blanking = !*blanking;
+                        blank = true;
+                    }
+                }
+                // Another condition: no longer a plain `__cplusplus` test;
+                // its branches stay as they are from here on.
+                Some(b"elif" | b"elifdef" | b"elifndef") => {
+                    if let Some(group @ Some(_)) = groups.last_mut() {
+                        *group = None;
+                        // `#elif` after a blanked `#if`: make it the `#if`.
+                        out[start..end].copy_from_slice(&rewrite_elif(&source[start..end]));
+                    }
+                }
+                Some(b"endif") => {
+                    blank = matches!(groups.pop(), Some(Some(_)));
+                }
+                _ => {}
+            }
+        }
+        if groups.contains(&Some(true)) {
+            blank = true;
+        }
+        let is_macro = line.len() > 2
+            && line[0].is_ascii_uppercase()
+            && line.contains(&b'_')
+            && line.iter().all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+        if is_macro && !in_directive && !in_enum && !matches!(prev_end, Some(b',' | b'(' | b'=')) {
+            blank = true;
+        }
+        if blank {
+            for b in &mut out[start..end] {
+                if !b.is_ascii_whitespace() {
+                    *b = b' ';
+                }
+            }
+        }
+        let code = without_comment(line);
+        if !is_comment(line) && !in_directive && !code.is_empty() {
+            if code.starts_with(b"}") {
+                in_enum = false;
+            }
+            if has_word(code, b"enum") {
+                enum_pending = true;
+            }
+            if enum_pending && code.ends_with(b"{") {
+                (in_enum, enum_pending) = (true, false);
+            } else if enum_pending && code.ends_with(b";") {
+                enum_pending = false; // `enum e;`, `enum e x;`
+            }
+            prev_end = code.last().copied();
+        }
+        start = end + 1;
+    }
+    out
+}
+
+fn is_comment(line: &[u8]) -> bool {
+    line.starts_with(b"//") || line.starts_with(b"/*") || line.starts_with(b"*")
+}
+
+fn has_word(line: &[u8], word: &[u8]) -> bool {
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    line.windows(word.len()).enumerate().any(|(i, w)| {
+        w == word && (i == 0 || !ident(line[i - 1])) && line.get(i + word.len()).is_none_or(|&b| !ident(b))
+    })
+}
+
+/// `line` without a trailing `// …` or `/* … */` comment.
+fn without_comment(line: &[u8]) -> &[u8] {
+    let cut = line.windows(2).position(|w| w == b"//" || w == b"/*").unwrap_or(line.len());
+    line[..cut].trim_ascii_end()
+}
+
+
+/// `#elif X` as `#if X  `, `#elifdef X` as `#ifdef X  ` (same length).
+fn rewrite_elif(line: &[u8]) -> Vec<u8> {
+    let mut out = line.to_vec();
+    if let Some(at) = out.windows(4).position(|w| w == b"elif") {
+        out.drain(at..at + 2);
+        out.extend_from_slice(b"  ");
+    }
+    out
 }
 
 fn is_header(ext: &str) -> bool {
@@ -124,6 +263,8 @@ struct Extractor<'s> {
     field_types: HashMap<String, HashMap<String, String>>,
     /// Class → method short names (declared or defined in this file).
     methods: HashMap<String, HashSet<String>>,
+    /// Each function's typed locals, by scope node id (built on first use).
+    locals: RefCell<HashMap<usize, Rc<ScopeLocals>>>,
 }
 
 impl Extractor<'_> {
@@ -476,22 +617,20 @@ impl Extractor<'_> {
                         }
                     }
                 }
-                let mut found = None;
-                let mut stack = vec![s];
-                while let Some(n) = stack.pop() {
-                    if n.start_byte() >= at.start_byte() {
-                        continue;
-                    }
+                if let Some(l) = self.locals.borrow().get(&s.id()) {
+                    return l.type_before(var, at.start_byte());
+                }
+                let l = Rc::new(ScopeLocals::collect(s, |n, add| {
                     if n.kind() == "declaration" {
                         for d in n.children_by_field_name("declarator", &mut n.walk()) {
-                            if innermost_name(d).is_some_and(|x| self.text(x) == var) {
-                                found = n.child_by_field_name("type").and_then(|t| self.type_name(t)).or(found);
+                            if let Some(x) = innermost_name(d) {
+                                add(self.text(x), n.child_by_field_name("type").and_then(|t| self.type_name(t)));
                             }
                         }
                     }
-                    stack.extend(n.named_children(&mut n.walk()));
-                }
-                return found;
+                }));
+                self.locals.borrow_mut().insert(s.id(), l.clone());
+                return l.type_before(var, at.start_byte());
             }
             scope = s.parent();
         }

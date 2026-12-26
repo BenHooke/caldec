@@ -138,3 +138,35 @@ fn jsconfig_paths_resolve() {
     index::run(&p).unwrap();
     assert!(has(&p, "call", "src/page.js", "src/lib/api.js#get"));
 }
+
+#[test]
+fn members_assigned_to_top_level_names() {
+    let src = "var res = Object.create(null);\nres.send = function send(body) { this.status(200); };\nres.status = function (code) {};\nres.alias = res.send;\nfunction Point(x) { this.x = x; }\nPoint.prototype.norm = function () {};\nPoint.ORIGIN = 0;\nPoint.prototype = { scale(k) {}, add: function (p) {} };\nwindow.global = function () {};\nmodule.exports = res;";
+    let syms = symbols("x.js", src);
+    for want in [
+        s("method", "res.send", false),
+        s("method", "res.status", false),
+        s("field", "res.alias", false),
+        s("method", "Point.norm", false),
+        s("field", "Point.ORIGIN", false),
+        s("method", "Point.scale", false),
+        s("method", "Point.add", false),
+    ] {
+        assert!(syms.contains(&want), "missing {want:?} in {syms:?}");
+    }
+    assert!(!syms.iter().any(|(_, n, _)| n.starts_with("window")), "{syms:?}");
+}
+
+#[test]
+fn calls_to_assigned_members_resolve() {
+    let (_tmp, p) = project_with(&[
+        (
+            "lib/response.js",
+            "var res = Object.create(null);\nmodule.exports = res;\nres.send = function send(body) {};\nres.json = function json(obj) {\n  return this.send(obj);\n};",
+        ),
+        ("lib/app.js", "var res = require('./response');\nfunction reply() { res.json({}); }"),
+    ]);
+    index::run(&p).unwrap();
+    assert!(has(&p, "call", "lib/response.js#res.json", "lib/response.js#res.send"));
+    assert!(has(&p, "call", "lib/app.js#reply", "lib/response.js#res.json"));
+}

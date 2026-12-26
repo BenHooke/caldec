@@ -104,6 +104,24 @@ fn parse_with(language: tree_sitter::Language, source: &[u8]) -> Result<Parsed> 
         for node in root.named_children(&mut root.walk()) {
             ex.top_level(node, Export::No);
         }
+        // Members assigned to top-level names, once all of them are known
+        // (a function declaration may follow its `Ctor.prototype.m = …`).
+        let top: HashSet<String> = ex
+            .symbols
+            .iter()
+            .filter(|s| !s.name.contains('.'))
+            .map(|s| s.name.clone())
+            .collect();
+        for node in root.named_children(&mut root.walk()) {
+            if node.kind() != "expression_statement" {
+                continue;
+            }
+            for child in node.named_children(&mut node.walk()) {
+                if child.kind() == "assignment_expression" {
+                    ex.member_assignment(child, &top);
+                }
+            }
+        }
         let calls = ex.calls(root);
         // `export { a, b as c }` marks earlier local declarations as exported.
         for sym in &mut ex.symbols {
@@ -536,6 +554,86 @@ impl<'s> Extractor<'s> {
         } else if let Some(name) = named {
             self.export_value(node, name, right);
         }
+    }
+
+    /// `obj.m = …`, `Ctor.prototype.m = …` and `Ctor.prototype = { m() {} }`
+    /// on a top-level name of this file: the member `obj.m` (Express's
+    /// `res.send = function send(body)`, ES5 classes), so `this.m()` and
+    /// `obj.m()` resolve like class members.
+    fn member_assignment(&mut self, node: Node, top: &HashSet<String>) {
+        let (Some(left), Some(right)) = (
+            node.child_by_field_name("left"),
+            node.child_by_field_name("right"),
+        ) else {
+            return;
+        };
+        if left.kind() != "member_expression" {
+            return;
+        }
+        let Some(path) = self.member_path(left) else {
+            return;
+        };
+        let parts: Vec<&str> = path.split('.').collect();
+        let base = parts[0];
+        if matches!(base, "exports" | "module") || !top.contains(base) {
+            return;
+        }
+        match parts[..] {
+            [_, "prototype"] if right.kind() == "object" => {
+                for part in right.named_children(&mut right.walk()) {
+                    let (key, value) = match part.kind() {
+                        "pair" => (part.child_by_field_name("key"), part.child_by_field_name("value")),
+                        "method_definition" => (part.child_by_field_name("name"), Some(part)),
+                        _ => continue,
+                    };
+                    if let (Some(k), Some(v)) = (key, value) {
+                        let member = self.text(k);
+                        let sig = format!("{base}.prototype.{member}");
+                        self.member_value(part, &format!("{base}.{member}"), &sig, v);
+                    }
+                }
+            }
+            [_, member] | [_, "prototype", member] if member != "constructor" => {
+                let span = node
+                    .parent()
+                    .filter(|p| p.kind() == "expression_statement")
+                    .unwrap_or(node);
+                self.member_value(span, &format!("{base}.{member}"), &path, right);
+            }
+            _ => {}
+        }
+    }
+
+    /// A member `qualified` whose value is `value`, spanning `span`.
+    fn member_value(&mut self, span: Node, qualified: &str, target: &str, value: Node) {
+        if self.symbols.iter().any(|s| s.name == qualified) {
+            return;
+        }
+        let kind = match value.kind() {
+            "function_expression" | "arrow_function" | "generator_function" | "method_definition" => {
+                Kind::Method
+            }
+            "class" => Kind::Class,
+            _ => Kind::Field,
+        };
+        let sig = match kind {
+            Kind::Field => target.to_string(),
+            _ => {
+                let body = value.child_by_field_name("body");
+                if kind == Kind::Method {
+                    self.own_body(body, qualified);
+                }
+                let end = body.map_or(value.end_byte(), |b| b.start_byte());
+                let head = self.slice(value.start_byte(), end);
+                if value.kind() == "method_definition" {
+                    let owner = target.rsplit_once('.').map_or(target, |(o, _)| o);
+                    format!("{owner}.{head}")
+                } else {
+                    format!("{target} = {head}")
+                }
+            }
+        };
+        self.push(span, span, kind, qualified.to_string(), Export::No, sig);
     }
 
     /// `name` exported with `value`: an alias for a local name, or a symbol.

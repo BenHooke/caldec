@@ -10,6 +10,27 @@ Compare results within one benchmark, not across them. Caldec changed between
 benchmarks, and so did Claude Code: a newer version changed how much agents
 read without Caldec, which moved the baselines.
 
+## December 25, 2026: Java and C++
+
+Claude Code 2.1.346, the same instructions as December 21, and a newer index
+(it now indexes JavaScript member assignments and uses less memory; Java and
+C++ graphs are unchanged by it). Two new sessions of three features each on
+public repos, built offline in a sandbox: gson at e44a74a (Java, 21 checks)
+and leveldb at 2946558 (C++, 18 checks). leveldb's tasks ask for tests;
+gson's say not to add them, because JUnit can't be fetched offline. Sonnet,
+5 runs each way per session (20 runs), on one day, interleaved. No runs were
+excluded.
+
+| Repo | Work | Sonnet, without → with | Change | Time | Checks passed (without → with) |
+|---|---|---|---|---|---|
+| gson | features | $0.257 → $0.076 | **−71%** | 1.40× | 100% → 100% |
+| leveldb | features | $0.161 → $0.077 | **−52%** | 1.56× | 100% → 100% |
+
+- Sonnet handed the work off and the worker used Caldec in all 10 runs with
+  Caldec; no run without it used Caldec. No commands were refused.
+- These are the only Java and C++ sessions so far, both feature work. Bug
+  fixes in these languages haven't been measured.
+
 ## December 21, 2026: Sonnet hands off every change
 
 Claude Code 2.1.346. `caldec init` now tells Sonnet and Opus that their first

@@ -50,20 +50,22 @@ If yours can't find `caldec`, symlink the binary onto your `PATH` instead:
 
 **Code changes.** Fresh Claude Code agents worked through the same sessions
 with and without Caldec: three features, or three bug reports, graded by
-hidden tests. Every task asks for tests with the change. With Caldec, Sonnet
-hands the work to a Haiku subagent and reviews it; sessions take 1.4–2.3×
-as long.
+hidden tests. Every task asks for tests with the change, except gson's
+(JUnit can't be fetched in the offline sandbox). With Caldec, Sonnet hands
+the work to a Haiku subagent and reviews it; sessions take 1.4–2.3× as long.
 
 | Repo | Language | Work | Cost, Sonnet | Checks passed (without → with) |
 |---|---|---|---|---|
 | A Next.js + FastAPI app | Python | features | **−80%** | 99.1% → 93.9% |
 | A Rust + SvelteKit app | Rust | features | **−79%** | 100% → 95.7% |
 | A FastAPI + React app | Python | features | **−74%** | 82.2% → 100% |
+| [google/gson](https://github.com/google/gson) | Java | features | **−71%** | 100% → 100% |
 | [healthchecks/healthchecks](https://github.com/healthchecks/healthchecks) (Django) | Python | features | **−61%** | 100% → 100% |
+| [google/leveldb](https://github.com/google/leveldb) | C++ | features | **−52%** | 100% → 100% |
 | healthchecks, with planted bugs | Python | bug fixes | **−52%** | 100% → 100% |
 | The FastAPI + React app, with a bug | TypeScript, Python | a front-end change, bug fixes | **−24%** | 100% → 100% |
-| **Features (average)** | | | **−74%** | 95.3% → 97.4% |
-| **All 6 (average)** | | | **−62%** | 96.9% → 98.3% |
+| **Features (average)** | | | **−69%** | 96.9% → 98.3% |
+| **All 8 (average)** | | | **−62%** | 97.7% → 98.7% |
 
 Haiku working alone, details, caveats and earlier results:
 [docs/past_benchmarks.md](docs/past_benchmarks.md).

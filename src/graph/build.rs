@@ -44,19 +44,26 @@ pub fn dep_key(path: &str) -> &str {
 /// Result of resolving a set of files.
 pub struct Computed {
     pub edges: Vec<Edge>,
-    pub files: BTreeMap<String, FileDeps>,
     /// Config files the resolvers read (e.g. tsconfig.json and what it extends).
     pub configs: BTreeSet<String>,
     pub warnings: Vec<String>,
 }
 
 /// Resolve `targets` (project-relative paths of files with an adapter) into
-/// edges. Facts of other files are loaded on demand.
-pub fn compute(project: &Project, files: &FileState, targets: &[&str]) -> Result<Computed> {
+/// edges. Facts of other files are loaded on demand. Each target's
+/// dependencies go to `sink` as soon as it is done: kept as strings until the
+/// end, a large monorepo's were most of the build's memory.
+pub fn compute(
+    project: &Project,
+    files: &FileState,
+    targets: &[&str],
+    sink: &mut dyn FnMut(String, FileDeps),
+) -> Result<Computed> {
     let tracked = TrackedFiles {
         project,
         files,
         seen: RefCell::default(),
+        interned: RefCell::default(),
         recorders: RefCell::default(),
         configs: RefCell::default(),
         by_name: OnceCell::new(),
@@ -78,7 +85,8 @@ pub fn compute(project: &Project, files: &FileState, targets: &[&str]) -> Result
         exports: RefCell::default(),
         exportable: RefCell::default(),
         replayed: RefCell::default(),
-        glob_indexes: RefCell::default(),
+        exporters: RefCell::default(),
+        exporter_files: RefCell::default(),
         load_error: RefCell::default(),
         imports: BTreeMap::new(),
         refs: BTreeMap::new(),
@@ -86,29 +94,26 @@ pub fn compute(project: &Project, files: &FileState, targets: &[&str]) -> Result
         unresolved: 0,
     };
 
-    let mut per_file = BTreeMap::new();
     for &path in targets {
         tracked.take_seen();
         b.replayed.borrow_mut().clear();
         let before = b.unresolved;
-        if let Some(parsed) = b.facts(path) {
-            b.file(path, &parsed);
+        if let Some((parsed, calls)) = b.target_facts(path) {
+            b.file(path, &parsed, &calls);
         }
         let mut seen = tracked.take_seen();
         seen.remove(path);
         let deps = seen.iter().map(|p| dep_key(p).to_string()).collect();
         let unresolved = b.unresolved - before;
-        per_file.insert(path.to_string(), FileDeps { unresolved, deps });
+        sink(path.to_string(), FileDeps { unresolved, deps });
     }
     if let Some(e) = b.load_error.take() {
         return Err(e);
     }
-
     let mut warnings: Vec<String> = b.resolvers.values().flat_map(|r| r.warnings()).collect();
     warnings.sort();
     Ok(Computed {
         edges: b.into_edges(),
-        files: per_file,
         configs: tracked.configs.take(),
         warnings,
     })
@@ -120,6 +125,7 @@ pub fn unresolved_imports(project: &Project, files: &FileState, path: &str) -> R
         project,
         files,
         seen: RefCell::default(),
+        interned: RefCell::default(),
         recorders: RefCell::default(),
         configs: RefCell::default(),
         by_name: OnceCell::new(),
@@ -147,8 +153,11 @@ struct TrackedFiles<'a> {
     files: &'a FileState,
     /// Paths looked at since the last `take_seen`.
     seen: RefCell<BTreeSet<String>>,
+    /// Every path noted while recording, stored once and shared by the
+    /// recordings and memo notes that hold it.
+    interned: RefCell<HashSet<Rc<str>>>,
     /// Open recordings (see `Builder::noting`): each also gets every path.
-    recorders: RefCell<Vec<BTreeSet<String>>>,
+    recorders: RefCell<Vec<HashSet<Rc<str>>>>,
     configs: RefCell<BTreeSet<String>>,
     /// File name → paths, and directory name → directory paths (sorted),
     /// built on first use: resolvers ask for them once per import.
@@ -162,9 +171,22 @@ impl TrackedFiles<'_> {
         if !seen.contains(path) {
             seen.insert(path.to_string());
         }
-        for r in self.recorders.borrow_mut().iter_mut() {
+        let mut recorders = self.recorders.borrow_mut();
+        if recorders.iter().all(|r| r.contains(path)) {
+            return;
+        }
+        let mut interned = self.interned.borrow_mut();
+        let shared = match interned.get(path) {
+            Some(p) => p.clone(),
+            None => {
+                let p: Rc<str> = Rc::from(path);
+                interned.insert(p.clone());
+                p
+            }
+        };
+        for r in recorders.iter_mut() {
             if !r.contains(path) {
-                r.insert(path.to_string());
+                r.insert(shared.clone());
             }
         }
     }
@@ -255,18 +277,26 @@ enum Binding {
     Namespace(String),
 }
 
-type Memo<T> = (T, Rc<BTreeSet<String>>);
+type Memo<T> = (T, Rc<[Rc<str>]>);
 type Found = Option<(String, String)>;
 type Names = Option<Rc<HashSet<String>>>;
 type GlobIndex = HashMap<String, (String, String)>;
 
-/// Glob lists longer than this are searched through a name index.
+/// Glob lists longer than this are searched through `Builder::exporters`.
 const GLOB_INDEX_MIN: usize = 8;
+
+struct GlobSearch<'g> {
+    position: HashMap<&'g str, usize>,
+    reexporting: Vec<usize>,
+}
 
 /// The files whose every name is in scope for the file being built.
 struct Globs<'g> {
     files: &'g [String],
     index: Option<&'g GlobIndex>,
+    /// Long glob lists: each file's position, and the positions of those
+    /// that re-export (searched in order, through `resolve_export`).
+    search: Option<&'g GlobSearch<'g>>,
     /// C and C++ (`files` is the flattened include closure), whose methods
     /// may be defined out of line: each name to the position of the first
     /// file defining it, exported or not.
@@ -291,9 +321,13 @@ struct Builder<'a> {
     /// Memos whose paths are already recorded for the file being built (by
     /// address of their note set): each is replayed once per file.
     replayed: RefCell<HashSet<usize>>,
-    /// Name indexes of long glob lists (a C# namespace, a Java package),
-    /// shared by the files that import the same list.
-    glob_indexes: RefCell<HashMap<Vec<String>, Memo<Rc<GlobIndex>>>>,
+    /// Exported name → the glob-imported files (without re-exports) that
+    /// define it, filled as files first appear among a file's globs: one
+    /// shared map instead of an index per glob list, as Java and C# files
+    /// each import their own (their package, its imports' packages).
+    exporters: RefCell<HashMap<String, Vec<String>>>,
+    /// Files already entered in `exporters`, and whether each re-exports.
+    exporter_files: RefCell<HashMap<String, bool>>,
     /// The first error from loading facts, reported after the run.
     load_error: RefCell<Option<anyhow::Error>>,
     /// (from, to) → imported names, in order of appearance
@@ -306,31 +340,59 @@ struct Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
-    /// The stored facts of `file`, loaded on first use. Records the dependency.
+    /// The facts of a file to resolve, with its calls, which the cache
+    /// doesn't keep (only the file being resolved needs them, and they were
+    /// a third of the facts held): read again if already cached.
+    fn target_facts(&self, file: &str) -> Option<(Rc<Parsed>, Vec<Call>)> {
+        let cached = self.cache.borrow().get(file).cloned();
+        match cached {
+            Some(hit) => {
+                let parsed = hit?;
+                self.tracked.note(file);
+                let calls = self.load(file)?.calls;
+                Some((parsed, calls))
+            }
+            None => {
+                self.tracked.note(file);
+                let mut full = self.load(file);
+                let calls = full.as_mut().map(|p| std::mem::take(&mut p.calls));
+                let slim = full.map(Rc::new);
+                self.cache.borrow_mut().insert(file.to_string(), slim.clone());
+                Some((slim?, calls?))
+            }
+        }
+    }
+
+    /// The stored facts of `file`, without its calls, loaded on first use.
+    /// Records the dependency.
     fn facts(&self, file: &str) -> Option<Rc<Parsed>> {
         self.tracked.note(file);
         if let Some(hit) = self.cache.borrow().get(file) {
             return hit.clone();
         }
-        let tracked = self.tracked.files.contains_key(file) && adapter_for(file).is_some();
-        let loaded = if !tracked {
-            None
-        } else {
-            match symbols::load(self.tracked.project, file) {
-                Ok(parsed) => parsed.map(Rc::new),
-                Err(e) => {
-                    self.load_error.borrow_mut().get_or_insert(e);
-                    None
-                }
-            }
-        };
-        self.cache
-            .borrow_mut()
-            .insert(file.to_string(), loaded.clone());
+        let loaded = self.load(file).map(|mut p| {
+            p.calls = Vec::new();
+            Rc::new(p)
+        });
+        self.cache.borrow_mut().insert(file.to_string(), loaded.clone());
         loaded
     }
 
-    fn file(&mut self, path: &str, parsed: &Parsed) {
+    /// A tracked file's stored facts (`None`: no adapter, or not indexed).
+    fn load(&self, file: &str) -> Option<Parsed> {
+        if !(self.tracked.files.contains_key(file) && adapter_for(file).is_some()) {
+            return None;
+        }
+        match symbols::load(self.tracked.project, file) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                self.load_error.borrow_mut().get_or_insert(e);
+                None
+            }
+        }
+    }
+
+    fn file(&mut self, path: &str, parsed: &Parsed, calls: &[Call]) {
         let mut bindings: HashMap<&str, Binding> = HashMap::new();
         // Modules whose every name is in scope (`use a::*`).
         let mut globs: Vec<String> = Vec::new();
@@ -435,18 +497,19 @@ impl<'a> Builder<'a> {
         let (globs, index, defined) = if c_family {
             let files = self.include_closure(&globs);
             let (index, defined) = self.flat_index(&files);
-            (files, Some(Rc::new(index)), Some(defined))
+            (files, Some(index), Some(defined))
         } else {
-            let index = (globs.len() > GLOB_INDEX_MIN).then(|| self.glob_index(&globs));
-            (globs, index, None)
+            (globs, None, None)
         };
+        let search = (index.is_none() && globs.len() > GLOB_INDEX_MIN).then(|| self.glob_search(&globs));
         let scope = Globs {
             files: &globs,
-            index: index.as_deref(),
+            index: index.as_ref(),
+            search: search.as_ref(),
             defined: defined.as_ref(),
             path,
         };
-        for call in &parsed.calls {
+        for call in calls {
             if let Some((file, sym)) = self.resolve_call(path, parsed, call, &bindings, &scope) {
                 if lazy.contains(&file) {
                     let top = sym.split('.').next().unwrap_or(&sym).to_string();
@@ -493,19 +556,19 @@ impl<'a> Builder<'a> {
     /// Runs `f`, returning its result with the paths it looked at (which
     /// stay recorded for the file being built).
     fn noting<T>(&self, f: impl FnOnce() -> T) -> Memo<T> {
-        self.tracked.recorders.borrow_mut().push(BTreeSet::new());
+        self.tracked.recorders.borrow_mut().push(HashSet::new());
         // Inside, every memo replays in full: these notes must be complete.
         let replayed = self.replayed.take();
         let out = f();
         self.replayed.borrow_mut().extend(replayed);
         let notes = self.tracked.recorders.borrow_mut().pop().unwrap_or_default();
-        (out, Rc::new(notes))
+        (out, notes.into_iter().collect())
     }
 
     /// A memoized result, its paths recorded again.
     fn replay<T: Clone>(&self, memo: Option<&Memo<T>>) -> Option<T> {
         let (value, notes) = memo?;
-        if self.replayed.borrow_mut().insert(Rc::as_ptr(notes) as usize) {
+        if self.replayed.borrow_mut().insert(Rc::as_ptr(notes).cast::<()>() as usize) {
             for n in notes.iter() {
                 self.tracked.note(n);
             }
@@ -535,39 +598,55 @@ impl<'a> Builder<'a> {
         memo.0
     }
 
-    /// Every name the glob-imported `files` export, to its definition: the
-    /// first file with the name wins, as a search in order would find.
-    fn glob_index(&self, files: &[String]) -> Rc<HashMap<String, (String, String)>> {
-        if let Some(hit) = self.replay(self.glob_indexes.borrow().get(files)) {
-            return hit;
-        }
-        let memo = self.noting(|| {
-            let mut index: HashMap<String, (String, String)> = HashMap::new();
-            for g in files {
-                let Some(parsed) = self.facts(g) else {
-                    continue;
-                };
-                if parsed.imports.iter().any(|i| i.reexport) {
-                    let Some(names) = self.exportable_names(g) else {
-                        continue;
-                    };
-                    for name in names.iter() {
-                        if !index.contains_key(name)
-                            && let Some(hit) = self.resolve_export(g, name, 0)
-                        {
-                            index.insert(name.clone(), hit);
+    /// A long glob list ready to search: each file's exported names entered
+    /// in `exporters` (once per run), and every file noted, as a search
+    /// through all of them would.
+    fn glob_search<'g>(&self, files: &'g [String]) -> GlobSearch<'g> {
+        let mut position = HashMap::with_capacity(files.len());
+        let mut reexporting = Vec::new();
+        for (i, g) in files.iter().enumerate() {
+            position.entry(g.as_str()).or_insert(i);
+            let Some(parsed) = self.facts(g) else {
+                continue;
+            };
+            let known = self.exporter_files.borrow().get(g).copied();
+            let reexports = match known {
+                Some(r) => r,
+                None => {
+                    let r = parsed.imports.iter().any(|i| i.reexport);
+                    if !r {
+                        let mut exporters = self.exporters.borrow_mut();
+                        for s in parsed.symbols.iter().filter(|s| s.exported) {
+                            let files = exporters.entry(s.name.clone()).or_default();
+                            if files.last() != Some(g) {
+                                files.push(g.clone());
+                            }
                         }
                     }
-                } else {
-                    for s in parsed.symbols.iter().filter(|s| s.exported) {
-                        index.entry(s.name.clone()).or_insert_with(|| (g.clone(), s.name.clone()));
-                    }
+                    self.exporter_files.borrow_mut().insert(g.clone(), r);
+                    r
                 }
+            };
+            if reexports {
+                reexporting.push(i);
             }
-            Rc::new(index)
+        }
+        GlobSearch { position, reexporting }
+    }
+
+    /// `name` from a long glob list: the first file that has it, as a search
+    /// in order would find.
+    fn glob_lookup(&self, files: &[String], search: &GlobSearch, name: &str) -> Option<(String, String)> {
+        let direct = self.exporters.borrow().get(name).and_then(|defs| {
+            defs.iter().filter_map(|f| search.position.get(f.as_str()).copied()).min()
         });
-        self.glob_indexes.borrow_mut().insert(files.to_vec(), memo.clone());
-        memo.0
+        let before = direct.unwrap_or(usize::MAX);
+        for &i in search.reexporting.iter().take_while(|&&i| i < before) {
+            if let Some(hit) = self.resolve_export(&files[i], name, 0) {
+                return Some(hit);
+            }
+        }
+        direct.map(|i| (files[i].clone(), name.to_string()))
     }
 
     /// `globs` followed through every `* from` re-export, in the order a
@@ -780,9 +859,10 @@ impl<'a> Builder<'a> {
                     .iter()
                     .any(|s| s.name == name)
                     .then(|| (path.to_string(), name.to_string()))
-                    .or_else(|| match globs.index {
-                        Some(index) => index.get(name).cloned(),
-                        None => globs.files.iter().find_map(|g| self.resolve_export(g, name, 0)),
+                    .or_else(|| match (globs.index, globs.search) {
+                        (Some(index), _) => index.get(name).cloned(),
+                        (None, Some(search)) => self.glob_lookup(globs.files, search, name),
+                        (None, None) => globs.files.iter().find_map(|g| self.resolve_export(g, name, 0)),
                     }),
             }
         };
@@ -811,7 +891,12 @@ impl<'a> Builder<'a> {
                 self.find_member(path, class, member, 0).map(|hit| self.out_of_line(globs, hit))
             }
             [base, member] => match bindings.get(base) {
-                Some(Binding::Namespace(file)) => self.resolve_export(file, member, 0),
+                // `const res = require('./response')` where that module does
+                // `module.exports = res`: a member of the exported object.
+                Some(Binding::Namespace(file)) => self.resolve_export(file, member, 0).or_else(|| {
+                    let (f, obj) = self.resolve_export(file, "default", 0)?;
+                    self.find_member(&f, &obj, member, 0)
+                }),
                 _ => {
                     // `Class.staticMethod()` on a local or imported class.
                     let (file, class) = named(base)?;

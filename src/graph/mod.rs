@@ -34,7 +34,7 @@ const GRAPH_FILE: &str = "index/graph";
 const HEADER: &str = "caldec-graph 1";
 /// Version of the resolver that produced the graph. When it changes, the graph
 /// is rebuilt from the stored facts (no re-parsing). Edge format: `HEADER`.
-const RESOLVER_VERSION: &str = "11";
+const RESOLVER_VERSION: &str = "12";
 const RESOLVER_VERSION_FILE: &str = "index/graph-version";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -149,10 +149,10 @@ pub fn symbol_id(file: &str, name: &str) -> String {
 /// nothing; [`update`] is what `caldec index` uses.
 pub fn build(project: &Project, files: &FileState) -> Result<(Vec<Edge>, Stats)> {
     let targets = code_files(files);
-    let computed = build::compute(project, files, &targets)?;
+    let mut unresolved = 0;
+    let computed = build::compute(project, files, &targets, &mut |_, d| unresolved += d.unresolved)?;
     let mut edges = computed.edges;
     edges.sort();
-    let unresolved = computed.files.values().map(|d| d.unresolved).sum();
     let stats = Stats::count(
         &edges,
         unresolved,
@@ -239,12 +239,11 @@ pub fn update(
         files.contains_key(f) && adapter_for(f).is_some() && !target_set.contains(f.as_str())
     });
 
-    let computed = build::compute(project, files, &targets)?;
+    let computed = build::compute(project, files, &targets, &mut |file, file_deps| {
+        deps.insert(file, file_deps)
+    })?;
     edges.extend(computed.edges);
     edges.sort();
-    for (file, file_deps) in computed.files {
-        deps.insert(file, file_deps);
-    }
     deps.configs.extend(computed.configs);
     for w in computed.warnings {
         if !deps.warnings.contains(&w) {
